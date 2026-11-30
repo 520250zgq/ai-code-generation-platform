@@ -13,6 +13,7 @@ import dev.langchain4j.service.tool.ToolExecution;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.FluxSink;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -96,14 +97,15 @@ public class JsonMessageStreamHandler {
             AtomicInteger toolExecutionCount = new AtomicInteger();
             tokenStream
                     .onPartialResponse(partialResponse -> {
-                        if (!sink.isCancelled() && StrUtil.isNotEmpty(partialResponse)) {
+                        // 生成任务被用户停止时，主动抛出异常终止 LangChain4j 的流式回调链，
+                        // 否则模型和工具循环会在后台继续跑，白白消耗配额并继续写文件。
+                        throwIfCancelled(sink);
+                        if (StrUtil.isNotEmpty(partialResponse)) {
                             sink.next(partialResponse);
                         }
                     })
                     .onToolExecuted(toolExecution -> {
-                        if (sink.isCancelled()) {
-                            return;
-                        }
+                        throwIfCancelled(sink);
                         int currentCount = toolExecutionCount.incrementAndGet();
                         if (currentCount > MAX_TOOL_EXECUTIONS_PER_TURN) {
                             BusinessException error = new BusinessException(ErrorCode.OPERATION_ERROR,
@@ -178,12 +180,35 @@ public class JsonMessageStreamHandler {
     }
 
     /**
+     * 生成流被取消时抛出内部异常，用于跳出 LangChain4j 的回调链。
+     *
+     * @param sink 当前流
+     */
+    private static void throwIfCancelled(FluxSink<String> sink) {
+        if (sink.isCancelled()) {
+            throw new StreamCancelledException();
+        }
+    }
+
+    /**
      * 工具调用超限时用于中断 LangChain4j 流式回调链的内部异常。
      * 对订阅者的错误已经通过 {@code sink.error} 发出，这里不再携带重复信息。
      */
     private static final class ToolExecutionLimitException extends RuntimeException {
 
         private ToolExecutionLimitException() {
+            super(null, null, false, false);
+        }
+    }
+
+    /**
+     * 生成被用户停止时用于中断 LangChain4j 流式回调链的内部异常。
+     *
+     * <p>终止信号已经由任务侧发出，这里只需要让模型回调链停下来，因此不生成堆栈。</p>
+     */
+    private static final class StreamCancelledException extends RuntimeException {
+
+        private StreamCancelledException() {
             super(null, null, false, false);
         }
     }

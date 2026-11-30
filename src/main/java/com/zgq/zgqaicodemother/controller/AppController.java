@@ -5,6 +5,8 @@ import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONUtil;
 import com.mybatisflex.core.paginate.Page;
 import com.zgq.annotation.AuthCheck;
+import com.zgq.zgqaicodemother.ai.generation.GenerationCancelledException;
+import com.zgq.zgqaicodemother.ai.generation.GenerationStatus;
 import com.zgq.zgqaicodemother.common.BaseResponse;
 import com.zgq.zgqaicodemother.common.DeleteRequest;
 import com.zgq.zgqaicodemother.common.ResultUtils;
@@ -30,6 +32,7 @@ import jakarta.annotation.Resource;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.web.bind.annotation.*;
@@ -311,7 +314,8 @@ public class AppController {
     @RateLimit(key = "ai-chat-hourly", permits = 120, windowSeconds = 3600)
     public Flux<ServerSentEvent<String>> chatToGenCode(@RequestParam Long appId,
                                                        @RequestParam String message,
-                                                       HttpServletRequest request) {
+                                                       HttpServletRequest request,
+                                                       HttpServletResponse response) {
         // 参数校验
         ThrowUtils.throwIf(appId == null || appId <= 0, ErrorCode.PARAMS_ERROR, "应用ID无效");
         ThrowUtils.throwIf(StrUtil.isBlank(message), ErrorCode.PARAMS_ERROR, "用户消息不能为空");
@@ -321,9 +325,97 @@ public class AppController {
         String safeMessage = safeReviewedText(review, message);
         // 获取当前登录用户
         User loginUser = userService.getLoginUser(request);
-        // 调用服务生成代码（流式）
+        prepareSseResponse(response);
+        // 启动后台生成任务：本请求只是观看者，浏览器断开不会中断生成。
         Flux<String> contentFlux = appService.chatToGenCode(appId, safeMessage, loginUser);
-        // 转换为 ServerSentEvent 格式
+        return toSseStream(contentFlux, appId);
+    }
+
+    /**
+     * 接管应用当前正在进行的生成（SSE）。
+     *
+     * <p>用户不小心返回上一页时，服务端生成任务仍在继续。重新进入应用后前端先查询状态，
+     * 发现 running 就调用本接口：服务端从头回放已生成内容，再继续推送后续片段，
+     * 因此用户看到的是同一轮生成，而不是重新开始。</p>
+     *
+     * @param appId   应用 ID
+     * @param request 请求对象
+     * @return 生成内容流
+     */
+    @GetMapping(value = "/chat/gen/resume", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public Flux<ServerSentEvent<String>> resumeChatToGenCode(@RequestParam Long appId,
+                                                             HttpServletRequest request,
+                                                             HttpServletResponse response) {
+        ThrowUtils.throwIf(appId == null || appId <= 0, ErrorCode.PARAMS_ERROR, "应用ID无效");
+        User loginUser = userService.getLoginUser(request);
+        prepareSseResponse(response);
+        // 没有可接管的任务时通过 SSE error 事件返回，避免流式响应变成不可解析的 JSON 错误页。
+        return toSseStream(Flux.defer(() -> {
+            try {
+                return appService.resumeGeneration(appId, loginUser);
+            } catch (RuntimeException error) {
+                return Flux.error(error);
+            }
+        }), appId);
+    }
+
+    /**
+     * 查询应用当前生成状态：前端进入页面时据此决定是接管生成还是回显历史。
+     *
+     * @param appId   应用 ID
+     * @param request 请求对象
+     * @return 生成状态快照
+     */
+    @GetMapping("/chat/gen/status")
+    public BaseResponse<GenerationStatus> getGenerationStatus(@RequestParam Long appId,
+                                                              HttpServletRequest request) {
+        ThrowUtils.throwIf(appId == null || appId <= 0, ErrorCode.PARAMS_ERROR, "应用ID无效");
+        User loginUser = userService.getLoginUser(request);
+        return ResultUtils.success(appService.getGenerationStatus(appId, loginUser));
+    }
+
+    /**
+     * 主动停止应用当前生成。
+     *
+     * @param appId   应用 ID
+     * @param request 请求对象
+     * @return 是否停止了一轮运行中的生成
+     */
+    @PostMapping("/chat/gen/stop")
+    public BaseResponse<Boolean> stopGeneration(@RequestParam Long appId, HttpServletRequest request) {
+        ThrowUtils.throwIf(appId == null || appId <= 0, ErrorCode.PARAMS_ERROR, "应用ID无效");
+        User loginUser = userService.getLoginUser(request);
+        return ResultUtils.success(appService.stopGeneration(appId, loginUser));
+    }
+
+    /**
+     * SSE 响应头：禁止缓存和代理缓冲，确保生成内容实时到达浏览器，断线也能被及时感知。
+     *
+     * <p>Nginx 默认会缓冲上游响应，SSE 会表现为“长时间没有输出、页面关闭后上游仍在写”。
+     * {@code X-Accel-Buffering: no} 是 Nginx 识别的关闭缓冲指令；代理层配置
+     * {@code proxy_buffering off} 后效果更稳定。</p>
+     *
+     * @param response 当前 HTTP 响应
+     */
+    private static void prepareSseResponse(HttpServletResponse response) {
+        if (response == null) {
+            return;
+        }
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "no-cache, no-transform");
+        response.setHeader("X-Accel-Buffering", "no");
+    }
+
+    /**
+     * 把文本生成流包装成前端使用的 SSE 协议：数据帧 + done 结束帧 + error/stopped 异常帧。
+     *
+     * <p>流式响应一旦开始就无法再写普通 JSON 错误体，因此错误统一用事件通知；主动停止
+     * 使用独立的 {@code stopped} 事件，避免前端把它显示成生成失败。</p>
+     *
+     * @param contentFlux 文本内容流
+     * @param appId       应用 ID，仅用于日志
+     * @return SSE 事件流
+     */
+    private Flux<ServerSentEvent<String>> toSseStream(Flux<String> contentFlux, Long appId) {
         return contentFlux
                 .map(chunk -> {
                     // 将内容包装成JSON对象
@@ -340,9 +432,14 @@ public class AppController {
                                 .data("")
                                 .build()
                 ))
-                // 流式响应已经开始后无法再写普通 JSON 错误体；用 SSE error 事件通知前端，
-                // 避免连接被直接断开时浏览器只显示 network error。
                 .onErrorResume(error -> {
+                    if (error instanceof GenerationCancelledException) {
+                        log.info("AI 代码生成已被用户停止，appId={}", appId);
+                        return Flux.just(ServerSentEvent.<String>builder()
+                                .event("stopped")
+                                .data("")
+                                .build());
+                    }
                     log.error("AI 代码生成流失败，appId={}", appId, error);
                     String reason = error instanceof BusinessException && StrUtil.isNotBlank(error.getMessage())
                             ? error.getMessage()

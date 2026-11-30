@@ -14,6 +14,11 @@
 | POST | `/list/page` | 管理员 | 按所有非时间字段分页查询，返回实体列表 |
 | GET | `/get?id=...` | 管理员 | 返回应用实体详情 |
 | GET | `/download/{appId}` | 应用创建者 | 下载过滤后的源代码 ZIP，仅创建者可下载 |
+| GET | `/chat/gen/code?appId=&message=` | 应用创建者 | 启动一轮后台生成，返回 SSE；浏览器断开不会中断 |
+| GET | `/chat/gen/status?appId=` | 应用创建者 | 查询生成状态（RUNNING / COMPLETED / FAILED / CANCELLED / IDLE） |
+| GET | `/chat/gen/resume?appId=` | 应用创建者 | 接管正在进行的生成：回放已有内容并继续推送 |
+| POST | `/chat/gen/stop?appId=` | 应用创建者 | 主动停止后台生成 |
+| GET | `/preview/{appId}` | 登录用户 | 查询生成站点预览状态和版本号 |
 
 ## 创建与更新
 
@@ -67,3 +72,14 @@
 ## 代码下载
 
 `GET /api/app/download/{appId}` 读取 `tmp/code_output/{codeGenType}_{appId}` 生成目录，排除依赖、构建产物和敏感文件后，以 ZIP 附件直接写入 HTTP 响应。只有应用创建者可以下载，管理员也不能越权。目录过滤规则、响应头和前端下载流程见 [download-module.md](./download-module.md)。
+
+## 生成任务与断线续传
+
+生成任务在服务端后台虚拟线程中执行，HTTP/SSE 只是这场生成的一个观看者：
+
+- 用户返回上一页或刷新页面时，浏览器取消订阅，但生成继续写代码、写对话历史、更新预览；
+- 重新进入应用时前端先调用 `/chat/gen/status`，发现 `running=true` 就调用 `/chat/gen/resume` 接管同一轮生成；
+- SSE 事件除原有的数据帧、`done`、`error` 外新增 `stopped`，表示用户主动停止；
+- 同一应用同时只允许一轮生成，由 `GenerationSessionRegistry` 和 `AiConcurrencyLimiter` 双重保证。
+
+完整的问题定位、锁泄漏根因和实现细节见 [generation-resume.md](./generation-resume.md)。

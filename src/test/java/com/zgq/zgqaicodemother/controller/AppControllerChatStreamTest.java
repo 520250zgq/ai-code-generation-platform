@@ -1,5 +1,7 @@
 package com.zgq.zgqaicodemother.controller;
 
+import com.zgq.zgqaicodemother.ai.generation.GenerationCancelledException;
+import com.zgq.zgqaicodemother.ai.generation.GenerationStatus;
 import com.zgq.zgqaicodemother.exception.BusinessException;
 import com.zgq.zgqaicodemother.exception.ErrorCode;
 import com.zgq.zgqaicodemother.model.entity.User;
@@ -8,6 +10,7 @@ import com.zgq.zgqaicodemother.security.prompt.PromptReviewService;
 import com.zgq.zgqaicodemother.service.AppService;
 import com.zgq.zgqaicodemother.service.UserService;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -42,6 +45,9 @@ class AppControllerChatStreamTest {
     @Mock
     private HttpServletRequest request;
 
+    @Mock
+    private HttpServletResponse response;
+
     @InjectMocks
     private AppController controller;
 
@@ -62,7 +68,7 @@ class AppControllerChatStreamTest {
         when(appService.chatToGenCode(APP_ID, MESSAGE, loginUser))
                 .thenReturn(Flux.just("part-1", "part-2"));
 
-        List<ServerSentEvent<String>> events = controller.chatToGenCode(APP_ID, MESSAGE, request)
+        List<ServerSentEvent<String>> events = controller.chatToGenCode(APP_ID, MESSAGE, request, response)
                 .collectList().block();
 
         assertEquals(3, events.size());
@@ -79,12 +85,59 @@ class AppControllerChatStreamTest {
                         Flux.error(new BusinessException(ErrorCode.SYSTEM_ERROR,
                                 "AI 返回的 JSON 代码不完整，请重试"))));
 
-        List<ServerSentEvent<String>> events = controller.chatToGenCode(APP_ID, MESSAGE, request)
+        List<ServerSentEvent<String>> events = controller.chatToGenCode(APP_ID, MESSAGE, request, response)
                 .collectList().block();
 
         assertEquals(2, events.size());
         assertEquals("error", events.get(1).event());
         assertTrue(events.get(1).data().contains("不完整"));
+    }
+
+    /**
+     * 用户点击“停止”时使用独立的 stopped 事件，前端据此展示“已停止”而不是“生成失败”。
+     */
+    @Test
+    void cancelledStreamEmitsStoppedEvent() {
+        when(userService.getLoginUser(request)).thenReturn(loginUser);
+        when(appService.chatToGenCode(APP_ID, MESSAGE, loginUser))
+                .thenReturn(Flux.concat(Flux.just("partial"),
+                        Flux.error(new GenerationCancelledException())));
+
+        List<ServerSentEvent<String>> events = controller.chatToGenCode(APP_ID, MESSAGE, request, response)
+                .collectList().block();
+
+        assertEquals(2, events.size());
+        assertEquals("stopped", events.get(1).event());
+        assertEquals("", events.get(1).data());
+    }
+
+    /**
+     * 重新进入页面时接管仍在运行的任务：应回放已有内容并正常以 done 结束。
+     */
+    @Test
+    void resumeStreamReplaysContentAndEndsWithDoneEvent() {
+        when(userService.getLoginUser(request)).thenReturn(loginUser);
+        when(appService.resumeGeneration(APP_ID, loginUser))
+                .thenReturn(Flux.just("part-1"));
+
+        List<ServerSentEvent<String>> events = controller.resumeChatToGenCode(APP_ID, request, response)
+                .collectList().block();
+
+        assertEquals(2, events.size());
+        assertEquals("{\"d\":\"part-1\"}", events.get(0).data());
+        assertEquals("done", events.get(1).event());
+    }
+
+    @Test
+    void statusAndStopDelegateToService() {
+        GenerationStatus status = new GenerationStatus(APP_ID, "gen-1", "RUNNING", true,
+                1L, 2L, MESSAGE, null);
+        when(userService.getLoginUser(request)).thenReturn(loginUser);
+        when(appService.getGenerationStatus(APP_ID, loginUser)).thenReturn(status);
+        when(appService.stopGeneration(APP_ID, loginUser)).thenReturn(true);
+
+        assertEquals(status, controller.getGenerationStatus(APP_ID, request).getData());
+        assertTrue(controller.stopGeneration(APP_ID, request).getData());
     }
 
     private static User loginUser() {

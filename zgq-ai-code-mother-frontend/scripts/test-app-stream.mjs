@@ -32,7 +32,9 @@ try {
 }
 
 after(() => rm(temporaryDirectory, { recursive: true, force: true }))
-const { generateAppCode } = await import(pathToFileURL(bundledModule).href)
+const { generateAppCode, resumeAppCode, GenerationStoppedError } = await import(
+  pathToFileURL(bundledModule).href
+)
 const encoder = new TextEncoder()
 
 // These frames match AppController.chatToGenCode: JSON { d: chunk }, then event: done.
@@ -294,4 +296,41 @@ test('调用前已取消的请求立即 reject，且不会发起 fetch', async (
   const { promise } = collect({ signal: controller.signal })
   await assert.rejects(promise, { name: 'AbortError' })
   assert.equal(fetchMock.mock.callCount(), 0)
+})
+
+test('续传只携带 appId，并在已生成内容之后继续接收片段', async (t) => {
+  const fetchMock = mockResponse(
+    t,
+    responseFromParts([chunkFrame('已经生成的内容') + chunkFrame('新的内容') + doneFrame()]),
+  )
+  const chunks = []
+  await resumeAppCode({
+    appId: '923456789012345678',
+    onChunk: (content) => chunks.push(content),
+  })
+
+  assert.deepEqual(chunks, ['已经生成的内容', '新的内容'])
+  assert.equal(fetchMock.mock.callCount(), 1)
+  const [input, options] = fetchMock.mock.calls[0].arguments
+  const url = new URL(input)
+  assert.equal(url.origin + url.pathname, 'https://stream.test/api/app/chat/gen/resume')
+  assert.equal(url.searchParams.get('appId'), '923456789012345678')
+  assert.equal(url.searchParams.has('message'), false, '续传不能重新提交提示词')
+  assert.equal(options.credentials, 'include')
+  assert.equal(options.headers.Accept, 'text/event-stream')
+})
+
+test('event: stopped 抛出 GenerationStoppedError，而不是普通失败', async (t) => {
+  mockResponse(
+    t,
+    responseFromParts([chunkFrame('生成到一半') + 'event: stopped\ndata:\n\n']),
+  )
+  const chunks = []
+  const promise = resumeAppCode({
+    appId: 7,
+    onChunk: (content) => chunks.push(content),
+  })
+
+  await assert.rejects(promise, (error) => error instanceof GenerationStoppedError)
+  assert.deepEqual(chunks, ['生成到一半'], '停止前收到的内容仍应保留给页面展示')
 })

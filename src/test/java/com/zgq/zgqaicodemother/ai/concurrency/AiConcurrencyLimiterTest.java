@@ -155,6 +155,43 @@ class AiConcurrencyLimiterTest {
         assertEquals(0, limiter.activeRequests());
     }
 
+    /**
+     * 回归测试：SSE 请求中断时，Reactor 的 doFinally 可能在另一个线程执行。
+     *
+     * <p>旧实现使用 ReentrantLock，只有持锁线程才能解锁。跨线程关闭租约时
+     * {@code unlock} 抛出 {@link IllegalMonitorStateException}，异常被 releaseQuietly
+     * 吞掉后应用许可永远不会归还，于是用户重新进入应用后一直看到“正在生成中”。
+     * 这里模拟“A 线程获取、B 线程释放”，下一个请求必须能立即拿到许可。</p>
+     */
+    @Test
+    void leaseCanBeClosedFromAnotherThread() throws Exception {
+        AiConcurrencyLimiter limiter = new AiConcurrencyLimiter(
+                properties(4, Duration.ofMillis(200), Duration.ofMillis(100)));
+        CountDownLatch holding = new CountDownLatch(1);
+        AtomicReference<AiConcurrencyLimiter.Lease> leaseRef = new AtomicReference<>();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread owner = Thread.ofVirtual().start(() -> {
+            try {
+                leaseRef.set(limiter.acquire(88L));
+                holding.countDown();
+            } catch (Throwable error) {
+                failure.set(error);
+            }
+        });
+        assertTrue(holding.await(2, TimeUnit.SECONDS));
+        assertNull(failure.get());
+
+        // 另一个线程关闭租约，对应 Reactor 在取消/终止回调线程上释放许可的真实场景。
+        Thread releaser = Thread.ofVirtual().start(() -> leaseRef.get().close());
+        releaser.join(2000);
+
+        try (AiConcurrencyLimiter.Lease retried = limiter.acquire(88L)) {
+            assertEquals(88L, retried.appId(), "跨线程释放后，同一应用必须能重新开始生成");
+        }
+        owner.join(2000);
+        assertEquals(0, limiter.activeRequests());
+    }
+
     private static AiConcurrencyProperties properties(int maxConcurrent,
                                                       Duration acquireTimeout,
                                                       Duration perAppTimeout) {

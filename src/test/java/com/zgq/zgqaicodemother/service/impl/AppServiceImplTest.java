@@ -9,6 +9,9 @@ import com.mybatisflex.core.query.QueryWrapper;
 import com.zgq.zgqaicodemother.ai.AiCodeGenTypeRoutingService;
 import com.zgq.zgqaicodemother.ai.concurrency.AiConcurrencyLimiter;
 import com.zgq.zgqaicodemother.ai.concurrency.AiConcurrencyProperties;
+import com.zgq.zgqaicodemother.ai.generation.AiGenerationService;
+import com.zgq.zgqaicodemother.ai.generation.GenerationSessionRegistry;
+import com.zgq.zgqaicodemother.ai.generation.GenerationStatus;
 import com.zgq.zgqaicodemother.ai.memory.ConversationMemoryCache;
 import com.zgq.zgqaicodemother.ai.resilience.AiRetryGuard;
 import com.zgq.zgqaicodemother.ai.resilience.AiRetryProperties;
@@ -29,6 +32,7 @@ import com.zgq.zgqaicodemother.preview.PreviewService;
 import com.zgq.zgqaicodemother.service.ChatHistoryService;
 import com.zgq.zgqaicodemother.service.ScreenshotService;
 import com.zgq.zgqaicodemother.service.UserService;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -43,6 +47,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import java.io.File;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.List;
 import java.util.Set;
 
@@ -99,17 +104,32 @@ class AppServiceImplTest {
     private AppServiceImpl appService;
 
     /**
+     * 每个用例使用独立的生成任务表，避免任务跨用例残留；用例结束后关闭后台清理线程。
+     */
+    private GenerationSessionRegistry generationSessionRegistry;
+
+    /**
      * 并发控制器与重试护轨使用真实实例：
-     * 前者只用到本地信号量与锁，后者在测试中通过禁用重试等价于直接调用，
+     * 前者只用到本地信号量与许可，后者在测试中通过禁用重试等价于直接调用，
      * 这样既不需要额外 stub，也能覆盖“许可获取/归还”和“路由调用”的真实路径。
      */
     @BeforeEach
     void setUpOptimizationDependencies() {
-        ReflectionTestUtils.setField(appService, "aiConcurrencyLimiter",
-                new AiConcurrencyLimiter(new AiConcurrencyProperties()));
+        AiConcurrencyLimiter limiter = new AiConcurrencyLimiter(new AiConcurrencyProperties());
+        generationSessionRegistry = new GenerationSessionRegistry(Duration.ofMinutes(1));
+        ReflectionTestUtils.setField(appService, "aiGenerationService",
+                new AiGenerationService(aiCodeGeneratorFacade, conversationMemoryCache,
+                        chatHistoryService, limiter, generationSessionRegistry));
         AiRetryProperties retryProperties = new AiRetryProperties();
         retryProperties.setEnabled(false);
         ReflectionTestUtils.setField(appService, "aiRetryGuard", new AiRetryGuard(retryProperties));
+    }
+
+    @AfterEach
+    void closeGenerationRegistry() {
+        if (generationSessionRegistry != null) {
+            generationSessionRegistry.close();
+        }
     }
 
     @Test
@@ -199,7 +219,7 @@ class AppServiceImplTest {
     }
 
     @Test
-    void chatStoresUserAndSuccessfulAiMessagesAfterSubscription() {
+    void chatStoresUserAndSuccessfulAiMessages() {
         Long appId = 888L;
         User loginUser = new User();
         loginUser.setId(42L);
@@ -297,6 +317,37 @@ class AppServiceImplTest {
         verify(chatHistoryService).removeByAppId(555L);
         verify(appService).removeById(555L);
         verify(conversationMemoryCache).evict(555L);
+    }
+
+    /**
+     * 续传、状态和停止都与发起生成使用同一套归属校验，不能通过 appId 查看或操控他人的任务。
+     */
+    @Test
+    void generationStatusAndResumeRequireOwnership() {
+        Long appId = 892L;
+        User owner = new User();
+        owner.setId(50L);
+        User other = new User();
+        other.setId(51L);
+        App app = new App();
+        app.setId(appId);
+        app.setUserId(owner.getId());
+        app.setCodeGenType(CodeGenTypeEnum.HTML.getValue());
+        doReturn(app).when(appService).getById(appId);
+
+        GenerationStatus status = appService.getGenerationStatus(appId, owner);
+        assertEquals("IDLE", status.state());
+        assertFalse(status.running());
+        assertFalse(appService.stopGeneration(appId, owner));
+
+        BusinessException resumeError = assertThrows(BusinessException.class,
+                () -> appService.resumeGeneration(appId, other));
+        assertEquals(ErrorCode.NO_AUTH_ERROR.getCode(), resumeError.getCode());
+        BusinessException chatError = assertThrows(BusinessException.class,
+                () -> appService.chatToGenCode(appId, "继续改", other));
+        assertEquals(ErrorCode.NO_AUTH_ERROR.getCode(), chatError.getCode());
+        assertTrue(assertThrows(BusinessException.class,
+                () -> appService.getGenerationStatus(appId, other)).getMessage().contains("无权限"));
     }
 
     @Test

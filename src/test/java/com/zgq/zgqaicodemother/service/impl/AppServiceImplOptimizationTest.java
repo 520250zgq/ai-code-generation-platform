@@ -4,6 +4,8 @@ import com.mybatisflex.core.paginate.Page;
 import com.zgq.zgqaicodemother.ai.AiCodeGenTypeRoutingService;
 import com.zgq.zgqaicodemother.ai.concurrency.AiConcurrencyLimiter;
 import com.zgq.zgqaicodemother.ai.concurrency.AiConcurrencyProperties;
+import com.zgq.zgqaicodemother.ai.generation.AiGenerationService;
+import com.zgq.zgqaicodemother.ai.generation.GenerationSessionRegistry;
 import com.zgq.zgqaicodemother.ai.memory.ConversationMemoryCache;
 import com.zgq.zgqaicodemother.ai.resilience.AiRetryGuard;
 import com.zgq.zgqaicodemother.ai.resilience.AiRetryProperties;
@@ -20,6 +22,7 @@ import com.zgq.zgqaicodemother.preview.PreviewService;
 import com.zgq.zgqaicodemother.service.ChatHistoryService;
 import com.zgq.zgqaicodemother.service.ScreenshotService;
 import dev.langchain4j.memory.chat.MessageWindowChatMemory;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -66,6 +69,8 @@ class AppServiceImplOptimizationTest {
 
     private final AiConcurrencyLimiter aiConcurrencyLimiter = new AiConcurrencyLimiter(concurrencyProperties());
 
+    private GenerationSessionRegistry generationSessionRegistry;
+
     private AppServiceImpl appService;
 
     private App app;
@@ -76,14 +81,16 @@ class AppServiceImplOptimizationTest {
     void setUp() {
         appService = org.mockito.Mockito.spy(new AppServiceImpl());
         ReflectionTestUtils.setField(appService, "chatHistoryService", chatHistoryService);
-        ReflectionTestUtils.setField(appService, "aiCodeGeneratorFacade", aiCodeGeneratorFacade);
         ReflectionTestUtils.setField(appService, "aiCodeGenTypeRoutingService",
                 mock(AiCodeGenTypeRoutingService.class));
         ReflectionTestUtils.setField(appService, "conversationMemoryCache", conversationMemoryCache);
         ReflectionTestUtils.setField(appService, "screenshotService", mock(ScreenshotService.class));
         ReflectionTestUtils.setField(appService, "goodAppListCache", goodAppListCache);
         ReflectionTestUtils.setField(appService, "previewService", previewService);
-        ReflectionTestUtils.setField(appService, "aiConcurrencyLimiter", aiConcurrencyLimiter);
+        generationSessionRegistry = new GenerationSessionRegistry(Duration.ofMinutes(1));
+        ReflectionTestUtils.setField(appService, "aiGenerationService",
+                new AiGenerationService(aiCodeGeneratorFacade, conversationMemoryCache,
+                        chatHistoryService, aiConcurrencyLimiter, generationSessionRegistry));
         AiRetryProperties retryProperties = new AiRetryProperties();
         retryProperties.setEnabled(false);
         ReflectionTestUtils.setField(appService, "aiRetryGuard", new AiRetryGuard(retryProperties));
@@ -96,6 +103,13 @@ class AppServiceImplOptimizationTest {
         app.setUserId(OWNER_ID);
         app.setCodeGenType(CodeGenTypeEnum.HTML.getValue());
         app.setAppName("测试应用");
+    }
+
+    @AfterEach
+    void closeGenerationRegistry() {
+        if (generationSessionRegistry != null) {
+            generationSessionRegistry.close();
+        }
     }
 
     @Test

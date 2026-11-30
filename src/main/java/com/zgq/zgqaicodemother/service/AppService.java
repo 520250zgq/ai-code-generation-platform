@@ -3,6 +3,7 @@ package com.zgq.zgqaicodemother.service;
 import com.mybatisflex.core.paginate.Page;
 import com.mybatisflex.core.query.QueryWrapper;
 import com.mybatisflex.core.service.IService;
+import com.zgq.zgqaicodemother.ai.generation.GenerationStatus;
 import com.zgq.zgqaicodemother.model.dto.app.AppAddRequest;
 import com.zgq.zgqaicodemother.model.dto.app.AppQueryRequest;
 import com.zgq.zgqaicodemother.model.entity.App;
@@ -111,12 +112,43 @@ public interface AppService extends IService<App> {
     /**
      * 以流式方式生成代码，并在每轮订阅中保存用户消息和最终 AI 回复。
      *
+     * <p>生成任务在服务端后台执行，返回的流只是本轮生成的一个观看者：浏览器断开（例如用户
+     * 返回上一页）不会中断生成。重新进入应用后调用 {@link #resumeGeneration} 可以接管同一轮
+     * 生成，看到完整内容并继续接收后续输出。</p>
+     *
      * @param appId     应用 id
      * @param message   用户本轮输入
      * @param loginUser 当前登录用户，必须是应用创建者
      * @return 逐段输出的 SSE 内容流
      */
     Flux<String> chatToGenCode(Long appId, String message, User loginUser);
+
+    /**
+     * 接管应用当前正在进行的生成（或刚结束、仍在回放窗口内的生成）。
+     *
+     * @param appId     应用 id
+     * @param loginUser 当前登录用户，必须是应用创建者
+     * @return 从头回放并继续接收后续内容的输出流
+     */
+    Flux<String> resumeGeneration(Long appId, User loginUser);
+
+    /**
+     * 查询应用当前生成状态，用于页面重新进入时判断是否需要接管输出。
+     *
+     * @param appId     应用 id
+     * @param loginUser 当前登录用户，必须是应用创建者
+     * @return 状态快照，没有任务时返回 IDLE
+     */
+    GenerationStatus getGenerationStatus(Long appId, User loginUser);
+
+    /**
+     * 主动停止应用当前生成；没有运行中的生成时返回 false。
+     *
+     * @param appId     应用 id
+     * @param loginUser 当前登录用户，必须是应用创建者
+     * @return 是否停止了一轮运行中的生成
+     */
+    boolean stopGeneration(Long appId, User loginUser);
 
     /**
      * 把生成目录复制到部署目录并保存部署标识，返回可访问地址。

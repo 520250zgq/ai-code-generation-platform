@@ -173,6 +173,9 @@ app:
       max-repeated-denials: ${AI_TOOL_MAX_REPEATED_DENIALS:5}
       turn-ttl: ${AI_TOOL_TURN_TTL:30m}
       max-tracked-turns: ${AI_TOOL_MAX_TRACKED_TURNS:2000}
+    # 生成任务：任务在后台执行，浏览器断开不会中断；结束后保留一段时间供页面重连回放。
+    generation:
+      session-retention: ${AI_GENERATION_SESSION_RETENTION:2m}
   # 主页精选应用列表缓存：读多写少，通过版本号失效，Redis 不可用时自动回源数据库。
   cache:
     enabled: ${APP_CACHE_ENABLED:true}

@@ -37,8 +37,9 @@ AI 接口限流限频、Prompt 审查与注入防护、重试护轨与工具调�
    无状态代理，后创建的实例被丢弃。
 3. **显式并发控制**：`AiConcurrencyLimiter` 同时限制“全局同时生成轮数”和“同一应用互斥”：
    - 全局：公平信号量，默认 8 轮，排队超时（默认 30s）返回 `SERVICE_BUSY`；
-   - 同一应用：应用级锁默认只等 5s，连续点击两次时快速返回“该应用正在生成中”。
-   两者通过 `Lease` 成对获取/释放，`Flux.doFinally` 保证完成、异常、取消都会归还许可。
+   - 同一应用：应用级许可默认只等 5s，连续点击两次时快速返回“该应用正在生成中”。
+   应用级许可使用线程无关的 `KeyedSemaphore`，许可可以从任意线程归还；生成任务本身在后台
+   虚拟线程中获取和释放许可，不再依赖 Reactor 回调线程（详见 1.5）。
 4. **虚拟线程**：`spring.threads.virtual.enabled=true`，SSE 连接由虚拟线程承载，
    容量不再受 Tomcat 平台线程数限制。
 
@@ -53,10 +54,29 @@ AI 接口限流限频、Prompt 审查与注入防护、重试护轨与工具调�
 
 ### 1.4 相关代码
 
-- `ai/concurrency/KeyedLock.java`：按 key 加锁、引用计数归零即清理，避免锁对象随应用数增长。
-- `ai/concurrency/AiConcurrencyLimiter.java`：全局许可 + 应用锁 + 幂等租约。
-- `ai/memory/ConversationMemoryCache.java`：锁内无 IO 的 LRU + 应用级加载锁。
-- `service/impl/AppServiceImpl#chatToGenCode`：在 `Flux.defer` 中申请许可，`doFinally` 归还。
+- `ai/concurrency/KeyedSemaphore.java`：线程无关的按 key 许可，引用计数归零即清理；
+- `ai/concurrency/KeyedLock.java`：线程绑定的可重入锁，用于同一线程内同步的短临界区；
+- `ai/concurrency/AiConcurrencyLimiter.java`：全局许可 + 应用级许可 + 幂等租约；
+- `ai/generation/AiGenerationService.java`：后台生成任务（断线继续、续传、停止）；
+- `ai/generation/GenerationSessionRegistry.java`：应用级任务登记与过期清理；
+- `ai/memory/ConversationMemoryCache.java`：锁内无 IO 的 LRU + 应用级加载锁；
+- `service/impl/AppServiceImpl#chatToGenCode`：启动后台任务，返回可观看的输出流。
+
+### 1.5 一次真实事故：浏览器返回导致生成中断并锁死应用
+
+早期实现把生成流直接作为 SSE 响应，并在 `Flux.doFinally` 中归还应用级 `ReentrantLock`。
+用户返回上一页时连接被取消，生成随订阅一起中断；同时 `doFinally` 可能在另一个线程执行，
+跨线程 `unlock` 抛出的 `IllegalMonitorStateException` 被静默吞掉，应用级锁永久泄漏，
+该应用之后一直提示“正在生成中”。
+
+修复分两层：
+
+1. 生成任务移入后台虚拟线程，SSE 只是订阅者，取消订阅不再影响生成；
+2. 应用级许可改为 `KeyedSemaphore`，并且获取/释放都在任务线程内完成，跨线程仍能正确归还。
+
+回归用例：`AiGenerationServiceTest#generationContinuesAfterViewerDisconnects`、
+`AiConcurrencyLimiterTest#leaseCanBeClosedFromAnotherThread`。完整说明见
+[generation-resume.md](./generation-resume.md)。
 
 ## 2. 主页精选列表 Redis 缓存
 
@@ -276,6 +296,8 @@ app:
       max-calls-per-turn: 60
       max-repeats-per-subject: 2
       max-repeated-denials: 5
+    generation:
+      session-retention: 2m    # 任务结束后保留输出供页面重连回放
   cache:
     enabled: true
     default-ttl: 60s
@@ -324,4 +346,7 @@ app:
 7. **预览**：Vue 工程首次构建较慢（npm install），确认 `waitForPreview` 的超时（6 分钟）
    大于实际构建时间，或在 CI 中预热依赖缓存；
 8. **降级演练**：手动停掉 Redis，确认首页列表、限流、预览状态、对话记忆都按文档降级，
-   业务不中断；恢复后确认缓存版本号正常递增。
+   业务不中断；恢复后确认缓存版本号正常递增；
+9. **生成续传**：确认 Nginx 对 SSE 路径关闭代理缓冲（`proxy_buffering off`），
+   `proxy_read_timeout` 不小于最长生成时间；多实例部署需要会话粘滞，否则 status/resume
+   可能落到另一个实例并回退为“按历史回显”（详见 [generation-resume.md](./generation-resume.md)）。

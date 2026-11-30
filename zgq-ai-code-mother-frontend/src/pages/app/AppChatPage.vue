@@ -283,7 +283,9 @@
               </div>
             </div>
           </form>
-          <p v-if="isOwner" class="session-note">对话历史会自动保存，刷新后仍可查看。</p>
+          <p v-if="isOwner" class="session-note">
+            生成任务在服务端继续，返回或刷新页面不会中断；对话历史会自动保存。
+          </p>
           <p v-else class="session-note">
             当前为只读访问，{{ canEdit ? '可查看已有历史。' : '不能读取或保存对话历史。' }}
           </p>
@@ -520,7 +522,8 @@ import { listChatHistoryByCursor } from '@/api/chatHistoryController'
 import { useLoginUserStore } from '@/stores/loginUser'
 import { getAppPreviewUrl, getErrorMessage, isSameId, toSafeHttpUrl } from '@/utils/app'
 import { downloadAppCode } from '@/utils/appDownload'
-import { generateAppCode } from '@/utils/appStream'
+import { generateAppCode, resumeAppCode, GenerationStoppedError } from '@/utils/appStream'
+import { getGenerationStatus, stopAppGeneration } from '@/utils/generation'
 import { buildPreviewUrl, getPreviewStatus, waitForPreview, type PreviewStatus } from '@/utils/preview'
 import {
   clearVisualEditorSelection,
@@ -576,6 +579,8 @@ const editModeHint = computed(() => {
 
 let pageVersion = 0
 let nextMessageId = 0
+/** 续传连接意外中断时的最大重连次数；超过后以服务端历史为准，避免无限重试。 */
+const MAX_RESUME_ATTEMPTS = 5
 let streamController: AbortController | undefined
 let probeController: AbortController | undefined
 let previewController: AbortController | undefined
@@ -665,16 +670,18 @@ async function loadApp() {
       await scrollMessages(true)
     }
 
+    // 用户可能是生成过程中返回上一页后又点进来：先问服务端任务是否仍在运行。
+    // 仍在运行就直接接管同一轮生成，既不重复发起请求，也不会因为上一轮占着应用锁而失败。
+    if (isOwner.value && (await attachRunningGeneration(version))) return
+
     // 首次进入自己的应用且没有任何历史时，才用初始化提示词自动发起第一轮对话。
     if (isOwner.value && historyLoaded && messages.value.length === 0 && app.value?.initPrompt) {
       await sendMessage(app.value.initPrompt)
       return
     }
 
-    // 已有至少一轮完整对话（用户 + AI）时回显已生成的网站；访客无法读取历史时保留探测兜底。
-    if (!historyLoaded || !canEdit.value || messages.value.length >= 2) {
-      await probeExistingPreview()
-    }
+    // 其余情况回显已生成的网站；状态接口会区分“没有产物”“构建中”“已就绪”。
+    await probeExistingPreview()
   } catch (error) {
     if (version !== pageVersion) return
     loadError.value = getErrorMessage(error, '应用加载失败，请稍后重试')
@@ -814,6 +821,111 @@ async function syncPreviewAfterGeneration(version: number) {
 /** 在非生成状态下重新加载预览，避免覆盖正在写入的生成结果。 */
 function refreshPreview() {
   if (previewUrl.value && !generating.value) setPreview()
+}
+
+/**
+ * 进入页面时接管服务端仍在运行的生成。
+ *
+ * <p>服务端生成任务和浏览器连接是解耦的：用户返回上一页后任务仍在继续。重新进入时先查询
+ * 状态，running=true 就接管输出并展示已生成的内容，而不是重新发起一轮（否则会被应用级
+ * 互斥许可拒绝）。</p>
+ *
+ * @returns 是否已接管；返回 true 时调用方不应再自动发送初始化提示词或重复探测预览
+ */
+async function attachRunningGeneration(version: number): Promise<boolean> {
+  const appId = app.value?.id
+  if (!appId || !isOwner.value || generating.value) return false
+  const status = await getGenerationStatus(appId)
+  if (version !== pageVersion || !status?.running) return false
+  const prompt = status.prompt || app.value?.initPrompt || ''
+  generating.value = true
+  attemptedGeneration.value = true
+  // 生成刚开始就刷新页面时，本轮用户消息可能还没落库；先补一条，避免对话看起来缺了提问。
+  const lastMessage = messages.value[messages.value.length - 1]
+  if (prompt && !(lastMessage?.role === 'user' && lastMessage.content === prompt)) {
+    messages.value.push({ id: ++nextMessageId, role: 'user', content: prompt })
+  }
+  const response: ChatMessage = {
+    id: ++nextMessageId,
+    role: 'assistant',
+    content: '',
+    status: 'streaming',
+    prompt,
+  }
+  messages.value.push(response)
+  activeResponse = response
+  stickToBottom = true
+  await scrollMessages(true)
+  // 后台读取续传流，页面继续响应用户操作（例如停止生成）。
+  void consumeResumedGeneration(version, response, 0)
+  return true
+}
+
+/**
+ * 读取续传流并在连接中断时按状态决定重连或回显历史。
+ *
+ * <p>服务端每次续传都会从头回放完整内容，因此重连前清空本地内容即可，不需要记录偏移量。
+ * 如果任务已经结束（例如代理超时期间刚好生成完成），以数据库历史为准，避免把已保存的
+ * 成功结果误报成失败。</p>
+ */
+async function consumeResumedGeneration(
+  version: number,
+  response: ChatMessage,
+  attempt: number,
+) {
+  const appId = app.value?.id
+  if (!appId || version !== pageVersion || !generating.value) return
+  const controller = new AbortController()
+  streamController = controller
+  try {
+    await resumeAppCode({
+      appId,
+      signal: controller.signal,
+      onChunk: (chunk) => {
+        if (version !== pageVersion || streamController !== controller) return
+        response.content += chunk
+        void scrollMessages()
+      },
+    })
+    if (version !== pageVersion || streamController !== controller || controller.signal.aborted)
+      return
+    response.status = 'complete'
+    await syncPreviewAfterGeneration(version)
+    void scrollMessages()
+  } catch (error) {
+    if (version !== pageVersion || streamController !== controller) return
+    if (controller.signal.aborted) return
+    if (error instanceof GenerationStoppedError) {
+      response.status = 'stopped'
+      void scrollMessages()
+      return
+    }
+    // 连接异常：先确认服务端任务是否仍在运行，再决定重连还是按历史回显。
+    const status = await getGenerationStatus(appId)
+    if (version !== pageVersion || !generating.value) return
+    if (status?.running && attempt < MAX_RESUME_ATTEMPTS) {
+      // 交给下一次续传接管状态，避免 finally 把 generating 提前置为 false。
+      streamController = undefined
+      response.content = ''
+      response.status = 'streaming'
+      await new Promise((resolve) => window.setTimeout(resolve, 800))
+      if (version !== pageVersion || !generating.value) return
+      void consumeResumedGeneration(version, response, attempt + 1)
+      return
+    }
+    // 任务已结束或无法继续接管：重新加载历史，成功回复或失败记录都以后端为准。
+    attemptedGeneration.value = false
+    await loadLatestHistory(version)
+    if (version !== pageVersion) return
+    await scrollMessages(true)
+    await probeExistingPreview()
+  } finally {
+    if (version === pageVersion && streamController === controller) {
+      generating.value = false
+      streamController = undefined
+      activeResponse = undefined
+    }
+  }
 }
 
 /**
@@ -1053,6 +1165,10 @@ async function sendMessage(value?: string) {
     if (version !== pageVersion || streamController !== controller) return
     if (controller.signal.aborted) {
       response.status = 'stopped'
+    } else if (error instanceof GenerationStoppedError) {
+      // 生成可能被其他标签页或服务端停止；这里同样展示为“已停止”，不弹失败提示。
+      response.status = 'stopped'
+      void scrollMessages()
     } else {
       response.status = 'error'
       response.error = getErrorMessage(error, '生成失败，请重试')
@@ -1067,14 +1183,21 @@ async function sendMessage(value?: string) {
   }
 }
 
-/** 主动中止当前生成请求，并把最后一条 AI 消息标记为已停止。 */
+/**
+ * 主动停止当前生成。
+ *
+ * <p>生成任务在服务端后台执行，只中止浏览器上的 SSE 连接并不会停止它，必须同时调用停止
+ * 接口；接口失败也不影响页面先回到“已停止”的可交互状态。</p>
+ */
 function stopGeneration() {
   if (!generating.value) return
+  const appId = app.value?.id
   streamController?.abort()
   streamController = undefined
   if (activeResponse) activeResponse.status = 'stopped'
   activeResponse = undefined
   generating.value = false
+  if (appId && isOwner.value) void stopAppGeneration(appId)
 }
 
 /** 部署当前应用，成功后展示可复制和可访问的部署地址。 */

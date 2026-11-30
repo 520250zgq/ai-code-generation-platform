@@ -25,7 +25,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <p>两个维度使用不同的等待策略：全局许可允许排队（用户能接受“稍等一会儿”），
  * 同一应用则快速失败（用户连续点击两次时应当立刻被告知正在生成中）。</p>
  *
- * <p>许可通过 {@link Lease} 归还：调用方必须在流结束、取消或异常时关闭租约，
+ * <p>应用级互斥使用 {@link KeyedSemaphore} 而不是 {@link KeyedLock}：AI 生成是异步数据流，
+ * 获取许可的线程和最终释放许可的线程可能不同（例如请求线程订阅、Reactor 取消回调在另一个
+ * 线程执行）。{@code ReentrantLock} 只允许持锁线程解锁，跨线程释放会抛
+ * {@link IllegalMonitorStateException}，一旦被吞掉就会把该应用永久锁死。这里改用
+ * “线程无关的许可租约”，从任意线程关闭 {@link Lease} 都能正确归还。</p>
+ *
+ * <p>许可通过 {@link Lease} 归还：调用方必须在任务结束、取消或异常时关闭租约，
  * 否则许可会泄漏并逐步把服务锁死。</p>
  */
 @Slf4j
@@ -39,9 +45,9 @@ public class AiConcurrencyLimiter {
     private final Semaphore globalPermits;
 
     /**
-     * 应用级互斥锁，按 appId 隔离。
+     * 应用级互斥租约，按 appId 隔离；许可是线程无关的，可由任意线程释放。
      */
-    private final KeyedLock<Long> appLocks = new KeyedLock<>();
+    private final KeyedSemaphore<Long> appLocks = new KeyedSemaphore<>();
 
     /**
      * 全局许可总数，用于统计活跃请求数。
@@ -151,14 +157,15 @@ public class AiConcurrencyLimiter {
     }
 
     /**
-     * 尝试获取应用级锁；等待时间取 perAppAcquireTimeout。
+     * 尝试获取应用级许可；等待时间取 perAppAcquireTimeout。
      */
     private boolean tryLockApp(Long appId) {
         Duration timeout = properties.getPerAppAcquireTimeout();
         long nanos = timeout == null ? 0L : Math.max(0L, timeout.toNanos());
         try {
-            // ReentrantLock 本身支持带超时的等待，一次等待即可，不需要拆成多个时间片轮询。
-            return appLocks.tryLock(appId, nanos, TimeUnit.NANOSECONDS);
+            // 使用线程无关的许可租约：快照任务可能在获取线程之外的线程结束，不能依赖
+            // ReentrantLock 的“只有持锁线程能解锁”语义。
+            return appLocks.tryAcquire(appId, nanos, TimeUnit.NANOSECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new BusinessException(ErrorCode.SERVICE_BUSY, "生成排队被中断，请稍后重试");
@@ -188,9 +195,9 @@ public class AiConcurrencyLimiter {
         }
         if (appLocked) {
             try {
-                appLocks.unlock(appId);
+                appLocks.release(appId);
             } catch (RuntimeException e) {
-                log.warn("释放 AI 生成应用锁失败，appId={}，原因={}", appId, e.getMessage());
+                log.warn("释放 AI 生成应用许可失败，appId={}，原因={}", appId, e.getMessage());
             }
         }
     }

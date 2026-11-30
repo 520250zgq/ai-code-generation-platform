@@ -10,13 +10,12 @@ import com.mybatisflex.core.paginate.Page;
 import com.mybatisflex.core.query.QueryWrapper;
 import com.mybatisflex.spring.service.impl.ServiceImpl;
 import com.zgq.zgqaicodemother.ai.AiCodeGenTypeRoutingService;
-import com.zgq.zgqaicodemother.ai.concurrency.AiConcurrencyLimiter;
+import com.zgq.zgqaicodemother.ai.generation.AiGenerationService;
+import com.zgq.zgqaicodemother.ai.generation.GenerationStatus;
 import com.zgq.zgqaicodemother.ai.memory.ConversationMemoryCache;
 import com.zgq.zgqaicodemother.ai.resilience.AiRetryGuard;
 import com.zgq.zgqaicodemother.cache.GoodAppListCache;
 import com.zgq.zgqaicodemother.constant.AppConstant;
-import com.zgq.zgqaicodemother.constant.ChatHistoryConstant;
-import com.zgq.zgqaicodemother.core.AiCodeGeneratorFacade;
 import com.zgq.zgqaicodemother.exception.BusinessException;
 import com.zgq.zgqaicodemother.exception.ErrorCode;
 import com.zgq.zgqaicodemother.exception.ThrowUtils;
@@ -24,7 +23,6 @@ import com.zgq.zgqaicodemother.mapper.AppMapper;
 import com.zgq.zgqaicodemother.model.dto.app.AppAddRequest;
 import com.zgq.zgqaicodemother.model.dto.app.AppQueryRequest;
 import com.zgq.zgqaicodemother.model.entity.App;
-import com.zgq.zgqaicodemother.model.enums.ChatHistoryMessageTypeEnum;
 import com.zgq.zgqaicodemother.model.entity.User;
 import com.zgq.zgqaicodemother.model.enums.CodeGenTypeEnum;
 import com.zgq.zgqaicodemother.preview.PreviewService;
@@ -91,8 +89,11 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
     @Resource
     private ChatHistoryService chatHistoryService;
 
+    /**
+     * AI 生成任务服务：任务在后台执行，HTTP 流只是观看者，浏览器断开不会中断生成。
+     */
     @Resource
-    private AiCodeGeneratorFacade aiCodeGeneratorFacade;
+    private AiGenerationService aiGenerationService;
 
     @Resource
     private AiCodeGenTypeRoutingService aiCodeGenTypeRoutingService;
@@ -102,12 +103,6 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
 
     @Resource
     private ScreenshotService screenshotService;
-
-    /**
-     * AI 生成并发控制器：限制全局并发，并保证同一应用同时只有一轮生成。
-     */
-    @Resource
-    private AiConcurrencyLimiter aiConcurrencyLimiter;
 
     /**
      * 主页精选列表缓存：读多写少，用版本号失效避免扫库。
@@ -412,6 +407,8 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
         chatHistoryService.removeByAppId(appId);
         boolean removed = this.removeById(appId);
         ThrowUtils.throwIf(!removed, ErrorCode.OPERATION_ERROR, "删除应用失败");
+        // 应用删除后停止仍在后台运行的生成任务，避免它继续写入已删除应用的代码和对话历史。
+        aiGenerationService.cancelAndRemove(appId);
         // 应用删除后清理本地缓存和 Redis 记忆，避免残留上下文被后续同 id 数据误用。
         conversationMemoryCache.evict(appId);
         // 预览状态也要一起清掉，否则新应用（同 id 复用）会读到旧的构建状态。
@@ -421,7 +418,11 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
     }
 
     /**
-     * 校验应用归属后返回流式生成结果，并在订阅、完成或失败时写入对话历史。
+     * 校验应用归属后启动一轮后台 AI 生成，并返回本轮生成的可观看输出流。
+     *
+     * <p>关键点：生成任务的生命周期不再绑定 HTTP 订阅。浏览器返回上一页只会取消观看者，
+     * 后台线程会继续生成、写入文件与对话历史；重新进入应用后通过
+     * {@link #resumeGeneration(Long, User)} 接管同一轮任务。</p>
      */
     @Override
     public Flux<String> chatToGenCode(Long appId, String message, User loginUser) {
@@ -437,74 +438,53 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
             throw new BusinessException(ErrorCode.NO_AUTH_ERROR, "无权限访问该应用");
         }
         // 4. 获取应用的代码生成类型
-        String codeGenTypeStr = app.getCodeGenType();
-        CodeGenTypeEnum codeGenTypeEnum = CodeGenTypeEnum.getEnumByValue(codeGenTypeStr);
+        CodeGenTypeEnum codeGenTypeEnum = CodeGenTypeEnum.getEnumByValue(app.getCodeGenType());
         if (codeGenTypeEnum == null) {
             throw new BusinessException(ErrorCode.SYSTEM_ERROR, "不支持的代码生成类型");
         }
-        // 5. 调用 AI 生成代码
-        // Flux.defer 让每次实际订阅对应一轮对话：先申请并发许可，再恢复对话记忆、保存用户消息，
-        // 最后调用模型并保存最终 AI 回复。许可在流结束、取消或异常时通过 doFinally 归还。
-        return Flux.defer(() -> {
-            AiConcurrencyLimiter.Lease lease = aiConcurrencyLimiter.acquire(appId);
-            Flux<String> stream;
-            try {
-                stream = doChatToGenCode(appId, message, loginUser, codeGenTypeEnum);
-            } catch (RuntimeException error) {
-                // 订阅阶段就失败（例如记忆初始化抛错）时不会触发 doFinally，需要手动归还许可。
-                lease.close();
-                throw error;
-            }
-            return stream.doFinally(signal -> lease.close());
-        });
+        // 5. 登记并启动后台生成任务；同一应用已有任务运行时在这里快速失败。
+        return aiGenerationService.start(appId, loginUser.getId(), message, codeGenTypeEnum);
     }
 
     /**
-     * 执行一轮真实的 AI 生成：恢复记忆、记录用户消息、生成并落库 AI 回复。
-     *
-     * <p>拆分出来是为了让并发许可的获取与释放在外层成对出现，内层只关心生成流程本身。</p>
+     * 接管应用当前正在进行的生成；权限规则与发起生成一致。
      */
-    private Flux<String> doChatToGenCode(Long appId, String message, User loginUser,
-                                         CodeGenTypeEnum codeGenTypeEnum) {
-        // 先初始化对话记忆：首次会从数据库回源历史，此时本轮用户消息尚未落库，避免重复加入上下文。
-        conversationMemoryCache.get(appId);
-        chatHistoryService.saveMessage(appId, loginUser.getId(), ChatHistoryMessageTypeEnum.USER, message);
-        StringBuilder responseBuilder = new StringBuilder();
-        Flux<String> codeStream;
-        try {
-            codeStream = aiCodeGeneratorFacade.generateAndSaveCodeStream(message, codeGenTypeEnum, appId);
-        } catch (RuntimeException error) {
-            // 同步创建流失败时仍保存失败消息，保证用户消息有对应的 AI 记录。
-            saveAiFailureMessage(appId, loginUser.getId(), error);
-            return Flux.error(error);
-        }
-        return codeStream
-                .doOnNext(responseBuilder::append)
-                .doOnComplete(() -> {
-                    String response = responseBuilder.toString();
-                    if (StrUtil.isNotBlank(response)) {
-                        chatHistoryService.saveMessage(appId, loginUser.getId(),
-                                ChatHistoryMessageTypeEnum.AI, response);
-                    }
-                })
-                .doOnError(error -> saveAiFailureMessage(appId, loginUser.getId(), error));
+    @Override
+    public Flux<String> resumeGeneration(Long appId, User loginUser) {
+        App app = verifyGenerationAccess(appId, loginUser);
+        return aiGenerationService.resume(app.getId());
     }
 
     /**
-     * 保存 AI 回复失败记录；保存失败时只记录日志，保留原始生成异常。
+     * 查询应用当前生成状态，供前端在进入页面时判断是否需要接管输出。
      */
-    private void saveAiFailureMessage(Long appId, Long userId, Throwable error) {
-        String detail = StrUtil.isNotBlank(error.getMessage())
-                ? error.getMessage() : error.getClass().getSimpleName();
-        try {
-            chatHistoryService.saveMessage(appId, userId, ChatHistoryMessageTypeEnum.AI,
-                    ChatHistoryConstant.AI_FAILURE_MESSAGE_PREFIX + detail);
-        } catch (Exception saveError) {
-            // 保存错误记录失败时保留原始生成异常，避免覆盖真正的失败原因。
-            log.error("保存 AI 回复失败记录失败，appId={}", appId, saveError);
+    @Override
+    public GenerationStatus getGenerationStatus(Long appId, User loginUser) {
+        App app = verifyGenerationAccess(appId, loginUser);
+        return aiGenerationService.status(app.getId());
+    }
+
+    /**
+     * 主动停止应用当前生成。
+     */
+    @Override
+    public boolean stopGeneration(Long appId, User loginUser) {
+        App app = verifyGenerationAccess(appId, loginUser);
+        return aiGenerationService.stop(app.getId());
+    }
+
+    /**
+     * 生成相关接口共用的访问校验：应用必须存在且属于当前登录用户。
+     */
+    private App verifyGenerationAccess(Long appId, User loginUser) {
+        ThrowUtils.throwIf(appId == null || appId <= 0, ErrorCode.PARAMS_ERROR, "应用 ID 不能为空");
+        ThrowUtils.throwIf(loginUser == null || loginUser.getId() == null, ErrorCode.NOT_LOGIN_ERROR);
+        App app = this.getById(appId);
+        ThrowUtils.throwIf(app == null, ErrorCode.NOT_FOUND_ERROR, "应用不存在");
+        if (!app.getUserId().equals(loginUser.getId())) {
+            throw new BusinessException(ErrorCode.NO_AUTH_ERROR, "无权限访问该应用");
         }
-        // 失败轮次不写入对话记忆；清理本地/Redis 缓存，让下一轮从数据库历史重新构建上下文。
-        conversationMemoryCache.evict(appId);
+        return app;
     }
 
     /**
