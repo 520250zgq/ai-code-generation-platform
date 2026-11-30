@@ -263,7 +263,7 @@ class AppServiceImplTest {
     }
 
     @Test
-    void chatStoresAiFailureDetailsWhenGenerationFails() {
+    void chatStoresGenericAiFailureMessageWhenGenerationFails() {
         Long appId = 889L;
         User loginUser = new User();
         loginUser.setId(43L);
@@ -281,12 +281,12 @@ class AppServiceImplTest {
         verify(chatHistoryService).saveMessage(appId, loginUser.getId(),
                 ChatHistoryMessageTypeEnum.USER, "fail please");
         verify(chatHistoryService).saveMessage(appId, loginUser.getId(),
-                ChatHistoryMessageTypeEnum.AI, "AI 回复失败：model unavailable");
+                ChatHistoryMessageTypeEnum.AI, "AI 回复失败：AI 生成中断，请重试");
         verify(conversationMemoryCache).evict(appId);
     }
 
     @Test
-    void chatStoresAiFailureDetailsWhenFacadeThrowsSynchronously() {
+    void chatStoresGenericAiFailureMessageWhenFacadeThrowsSynchronously() {
         Long appId = 890L;
         User loginUser = new User();
         loginUser.setId(44L);
@@ -304,7 +304,7 @@ class AppServiceImplTest {
         verify(chatHistoryService).saveMessage(appId, loginUser.getId(),
                 ChatHistoryMessageTypeEnum.USER, "sync fail");
         verify(chatHistoryService).saveMessage(appId, loginUser.getId(),
-                ChatHistoryMessageTypeEnum.AI, "AI 回复失败：stream init failed");
+                ChatHistoryMessageTypeEnum.AI, "AI 回复失败：AI 生成中断，请重试");
         verify(conversationMemoryCache).evict(appId);
     }
 

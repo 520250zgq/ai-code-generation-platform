@@ -146,7 +146,7 @@
                 />
                 <p v-else-if="item.content" class="message-text">{{ item.content }}</p>
                 <div v-else-if="item.status === 'streaming'" class="thinking-indicator">
-                  <span /><span /><span /><em>正在思考你的想法</em>
+                  <span /><span /><span /><em>{{ item.progress || '正在思考你的想法' }}</em>
                 </div>
                 <p v-else class="message-text">
                   {{ item.status === 'stopped' ? '本次生成已停止。' : '未收到生成内容。' }}
@@ -154,7 +154,9 @@
                 <span v-if="item.status === 'streaming' && item.content" class="typing-cursor" />
               </div>
               <div v-if="item.role === 'assistant'" class="message-status" :class="item.status">
-                <template v-if="item.status === 'streaming'">正在生成代码，请稍候…</template>
+                <template v-if="item.status === 'streaming'">{{
+                  item.progress || '正在生成代码，请稍候…'
+                }}</template>
                 <template v-else-if="item.status === 'complete'"
                   >✓ 生成完成，网站效果已更新</template
                 >
@@ -541,6 +543,8 @@ type ChatMessage = {
   status?: MessageStatus
   prompt?: string
   error?: string
+  /** 服务端推送的思考提示，例如“AI 正在思考并生成代码…（已用时 6 秒）”。 */
+  progress?: string
 }
 
 const route = useRoute()
@@ -851,6 +855,7 @@ async function attachRunningGeneration(version: number): Promise<boolean> {
     content: '',
     status: 'streaming',
     prompt,
+    progress: '正在继续生成…',
   }
   messages.value.push(response)
   activeResponse = response
@@ -886,6 +891,11 @@ async function consumeResumedGeneration(
         response.content += chunk
         void scrollMessages()
       },
+      onProgress: (text) => {
+        if (version !== pageVersion || streamController !== controller) return
+        response.progress = text
+        void scrollMessages()
+      },
     })
     if (version !== pageVersion || streamController !== controller || controller.signal.aborted)
       return
@@ -908,6 +918,7 @@ async function consumeResumedGeneration(
       streamController = undefined
       response.content = ''
       response.status = 'streaming'
+      response.progress = '正在重新连接生成任务…'
       await new Promise((resolve) => window.setTimeout(resolve, 800))
       if (version !== pageVersion || !generating.value) return
       void consumeResumedGeneration(version, response, attempt + 1)
@@ -1138,6 +1149,7 @@ async function sendMessage(value?: string) {
     content: '',
     status: 'streaming',
     prompt: messageToSend,
+    progress: '正在理解需求并准备生成…',
   })
   const response = messages.value[messages.value.length - 1]!
   activeResponse = response
@@ -1152,6 +1164,11 @@ async function sendMessage(value?: string) {
       onChunk: (chunk) => {
         if (version !== pageVersion || streamController !== controller) return
         response.content += chunk
+        void scrollMessages()
+      },
+      onProgress: (text) => {
+        if (version !== pageVersion || streamController !== controller) return
+        response.progress = text
         void scrollMessages()
       },
     })
@@ -1612,8 +1629,9 @@ onBeforeUnmount(() => {
 }
 .thinking-indicator {
   display: flex;
-  align-items: center;
-  height: 30px;
+  align-items: flex-start;
+  min-height: 30px;
+  padding: 4px 0;
   gap: 4px;
 }
 .thinking-indicator > span {
@@ -1630,10 +1648,14 @@ onBeforeUnmount(() => {
   animation-delay: 0.3s;
 }
 .thinking-indicator em {
+  flex: 1;
+  min-width: 0;
   font-style: normal;
   font-size: 11px;
+  line-height: 1.6;
   color: #91a296;
   margin-left: 6px;
+  overflow-wrap: anywhere;
 }
 .typing-cursor {
   display: inline-block;

@@ -258,11 +258,15 @@ public class AiGenerationService {
     /**
      * 保存 AI 回复失败记录；保存失败时只记录日志，保留原始生成异常。
      *
+     * <p>业务异常携带的是用户可读原因（例如代码不完整），可以原样写入历史；NPE、连接超时等
+     * 非业务异常只写日志，历史里统一展示通用提示，避免把类名和堆栈细节暴露给用户。</p>
+     *
      * <p>失败轮次不写入对话记忆，清理本地/Redis 缓存，让下一轮从数据库历史重新构建上下文。</p>
      */
     private void saveAiFailureMessage(GenerationSession session, Throwable error) {
-        String detail = StrUtil.isNotBlank(error.getMessage())
-                ? error.getMessage() : error.getClass().getSimpleName();
+        String detail = error instanceof BusinessException && StrUtil.isNotBlank(error.getMessage())
+                ? error.getMessage()
+                : GenerationSession.GENERIC_FAILURE_MESSAGE;
         try {
             chatHistoryService.saveMessage(session.appId(), session.userId(),
                     ChatHistoryMessageTypeEnum.AI, ChatHistoryConstant.AI_FAILURE_MESSAGE_PREFIX + detail);

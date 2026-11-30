@@ -71,10 +71,12 @@ class AppControllerChatStreamTest {
         List<ServerSentEvent<String>> events = controller.chatToGenCode(APP_ID, MESSAGE, request, response)
                 .collectList().block();
 
-        assertEquals(3, events.size());
-        assertEquals("{\"d\":\"part-1\"}", events.get(0).data());
-        assertEquals("{\"d\":\"part-2\"}", events.get(1).data());
-        assertEquals("done", events.get(2).event());
+        assertEquals(4, events.size());
+        assertEquals("progress", events.get(0).event());
+        assertTrue(events.get(0).data().contains("正在理解需求"), events.get(0).data());
+        assertEquals("{\"d\":\"part-1\"}", events.get(1).data());
+        assertEquals("{\"d\":\"part-2\"}", events.get(2).data());
+        assertEquals("done", events.get(3).event());
     }
 
     @Test
@@ -88,9 +90,10 @@ class AppControllerChatStreamTest {
         List<ServerSentEvent<String>> events = controller.chatToGenCode(APP_ID, MESSAGE, request, response)
                 .collectList().block();
 
-        assertEquals(2, events.size());
-        assertEquals("error", events.get(1).event());
-        assertTrue(events.get(1).data().contains("不完整"));
+        assertEquals(3, events.size());
+        assertEquals("progress", events.get(0).event());
+        assertEquals("error", events.get(2).event());
+        assertTrue(events.get(2).data().contains("不完整"));
     }
 
     /**
@@ -106,9 +109,10 @@ class AppControllerChatStreamTest {
         List<ServerSentEvent<String>> events = controller.chatToGenCode(APP_ID, MESSAGE, request, response)
                 .collectList().block();
 
-        assertEquals(2, events.size());
-        assertEquals("stopped", events.get(1).event());
-        assertEquals("", events.get(1).data());
+        assertEquals(3, events.size());
+        assertEquals("progress", events.get(0).event());
+        assertEquals("stopped", events.get(2).event());
+        assertEquals("", events.get(2).data());
     }
 
     /**
@@ -117,15 +121,20 @@ class AppControllerChatStreamTest {
     @Test
     void resumeStreamReplaysContentAndEndsWithDoneEvent() {
         when(userService.getLoginUser(request)).thenReturn(loginUser);
+        when(appService.getGenerationStatus(APP_ID, loginUser))
+                .thenReturn(new GenerationStatus(APP_ID, "gen-1", "RUNNING", true,
+                        1L, 8_000L, MESSAGE, null));
         when(appService.resumeGeneration(APP_ID, loginUser))
                 .thenReturn(Flux.just("part-1"));
 
         List<ServerSentEvent<String>> events = controller.resumeChatToGenCode(APP_ID, request, response)
                 .collectList().block();
 
-        assertEquals(2, events.size());
-        assertEquals("{\"d\":\"part-1\"}", events.get(0).data());
-        assertEquals("done", events.get(1).event());
+        assertEquals(3, events.size());
+        assertEquals("progress", events.get(0).event());
+        assertTrue(events.get(0).data().contains("已用时 8 秒"), events.get(0).data());
+        assertEquals("{\"d\":\"part-1\"}", events.get(1).data());
+        assertEquals("done", events.get(2).event());
     }
 
     @Test

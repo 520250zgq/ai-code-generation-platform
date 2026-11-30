@@ -38,7 +38,9 @@ import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.web.bind.annotation.*;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.Map;
 
@@ -52,6 +54,15 @@ import java.util.Map;
 @RequestMapping("/app")
 @Slf4j
 public class AppController {
+
+    /**
+     * 思考提示的推送间隔。
+     *
+     * <p>Vue 工程模式下，模型可能长时间只在生成工具调用参数，没有可展示的正文；如果只等
+     * 模型输出，用户会以为任务卡死。这里每 3 秒推送一次 {@code progress} 事件，让页面持续
+     * 显示“正在思考并生成代码”和已用时间。</p>
+     */
+    private static final Duration SSE_PROGRESS_INTERVAL = Duration.ofSeconds(3);
 
     @Resource
     private AppService appService;
@@ -328,7 +339,7 @@ public class AppController {
         prepareSseResponse(response);
         // 启动后台生成任务：本请求只是观看者，浏览器断开不会中断生成。
         Flux<String> contentFlux = appService.chatToGenCode(appId, safeMessage, loginUser);
-        return toSseStream(contentFlux, appId);
+        return toSseStream(contentFlux, appId, 0L);
     }
 
     /**
@@ -349,6 +360,17 @@ public class AppController {
         ThrowUtils.throwIf(appId == null || appId <= 0, ErrorCode.PARAMS_ERROR, "应用ID无效");
         User loginUser = userService.getLoginUser(request);
         prepareSseResponse(response);
+        // 续传时把任务已运行的时间带入思考提示，避免页面重新连接后显示“已用时 0 秒”。
+        // 状态查询失败不阻塞续传：没有可接管任务时由 resume 自己返回 SSE error 事件。
+        long elapsedMillis = 0L;
+        try {
+            GenerationStatus status = appService.getGenerationStatus(appId, loginUser);
+            if (status != null && status.running()) {
+                elapsedMillis = status.elapsedMillis();
+            }
+        } catch (RuntimeException error) {
+            log.debug("查询续传任务状态失败，按新连接处理，appId={}，原因={}", appId, error.getMessage());
+        }
         // 没有可接管的任务时通过 SSE error 事件返回，避免流式响应变成不可解析的 JSON 错误页。
         return toSseStream(Flux.defer(() -> {
             try {
@@ -356,7 +378,7 @@ public class AppController {
             } catch (RuntimeException error) {
                 return Flux.error(error);
             }
-        }), appId);
+        }), appId, elapsedMillis);
     }
 
     /**
@@ -406,17 +428,27 @@ public class AppController {
     }
 
     /**
-     * 把文本生成流包装成前端使用的 SSE 协议：数据帧 + done 结束帧 + error/stopped 异常帧。
+     * 把文本生成流包装成前端使用的 SSE 协议：内容帧 + 思考提示 + done 结束帧 + error/stopped 异常帧。
      *
      * <p>流式响应一旦开始就无法再写普通 JSON 错误体，因此错误统一用事件通知；主动停止
      * 使用独立的 {@code stopped} 事件，避免前端把它显示成生成失败。</p>
      *
-     * @param contentFlux 文本内容流
-     * @param appId       应用 ID，仅用于日志
+     * <p>{@code progress} 事件只描述任务仍在运行（例如“AI 正在思考并生成代码…（已用时 6 秒）”），
+     * 不进入对话历史和预览。Vue 工程模式下模型生成工具调用参数时不产生正文，正是靠它让用户
+     * 知道任务没有卡死。</p>
+     *
+     * @param contentFlux        文本内容流
+     * @param appId              应用 ID，仅用于日志
+     * @param initialElapsedMillis 任务已经运行的毫秒数；新任务为 0，续传时取状态快照
      * @return SSE 事件流
      */
-    private Flux<ServerSentEvent<String>> toSseStream(Flux<String> contentFlux, Long appId) {
-        return contentFlux
+    private Flux<ServerSentEvent<String>> toSseStream(Flux<String> contentFlux,
+                                                      Long appId,
+                                                      long initialElapsedMillis) {
+        // 内容流结束时关闭思考提示。只用 complete 信号，不把每个内容片段再复制一遍。
+        Sinks.Many<Boolean> contentDone = Sinks.many().unicast().onBackpressureBuffer();
+        Flux<ServerSentEvent<String>> content = contentFlux
+                .doFinally(signal -> contentDone.tryEmitComplete())
                 .map(chunk -> {
                     // 将内容包装成JSON对象
                     Map<String, String> wrapper = Map.of("d", chunk);
@@ -424,7 +456,16 @@ public class AppController {
                     return ServerSentEvent.<String>builder()
                             .data(jsonData)
                             .build();
-                })
+                });
+        Flux<ServerSentEvent<String>> progress = Flux.concat(
+                        Mono.just(progressEvent(progressMessage(initialElapsedMillis, true))),
+                        Flux.interval(SSE_PROGRESS_INTERVAL)
+                                .map(tick -> progressEvent(progressMessage(
+                                        initialElapsedMillis + (tick + 1) * SSE_PROGRESS_INTERVAL.toMillis(),
+                                        false))))
+                // 内容结束（完成、失败或取消）后停止心跳，避免 done 之后还有事件。
+                .takeUntilOther(contentDone.asFlux());
+        return Flux.merge(progress, content)
                 .concatWith(Mono.just(
                         // 发送结束事件
                         ServerSentEvent.<String>builder()
@@ -450,6 +491,34 @@ public class AppController {
                             .data(jsonData)
                             .build());
                 });
+    }
+
+    /**
+     * 构造一条思考提示事件。
+     *
+     * @param message 展示给用户的提示
+     * @return SSE progress 事件
+     */
+    private static ServerSentEvent<String> progressEvent(String message) {
+        return ServerSentEvent.<String>builder()
+                .event("progress")
+                .data(JSONUtil.toJsonStr(Map.of("message", message)))
+                .build();
+    }
+
+    /**
+     * 根据任务已运行时间生成思考提示。
+     *
+     * @param elapsedMillis 已运行毫秒数
+     * @param initial       是否为连接建立后的第一条提示
+     * @return 可读提示
+     */
+    private static String progressMessage(long elapsedMillis, boolean initial) {
+        long seconds = Math.max(0L, elapsedMillis) / 1000L;
+        if (initial && seconds < 2) {
+            return "正在理解需求并准备生成…";
+        }
+        return "AI 正在思考并生成代码…（已用时 " + seconds + " 秒）";
     }
 
     /**

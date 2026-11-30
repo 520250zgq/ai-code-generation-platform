@@ -320,6 +320,27 @@ test('续传只携带 appId，并在已生成内容之后继续接收片段', as
   assert.equal(options.headers.Accept, 'text/event-stream')
 })
 
+test('progress 事件只更新思考提示，不进入正文也不提前结束流', async (t) => {
+  mockResponse(
+    t,
+    responseFromParts([
+      'event: progress\ndata: {"message":"AI 正在思考并生成代码…（已用时 3 秒）"}\n\n' +
+        chunkFrame('正文') +
+        doneFrame(),
+    ]),
+  )
+  const chunks = []
+  const progress = []
+  await resumeAppCode({
+    appId: 7,
+    onChunk: (content) => chunks.push(content),
+    onProgress: (text) => progress.push(text),
+  })
+
+  assert.deepEqual(progress, ['AI 正在思考并生成代码…（已用时 3 秒）'])
+  assert.deepEqual(chunks, ['正文'])
+})
+
 test('event: stopped 抛出 GenerationStoppedError，而不是普通失败', async (t) => {
   mockResponse(
     t,

@@ -3,6 +3,8 @@ import { API_BASE_URL } from '@/config'
 interface ResumeAppCodeOptions {
   appId: number | string
   onChunk: (text: string) => void
+  /** 服务端心跳/思考提示；只用于更新页面上的状态文字，不属于生成内容。 */
+  onProgress?: (text: string) => void
   signal?: AbortSignal
 }
 
@@ -95,6 +97,18 @@ async function consumeSse(url: string, options: ResumeAppCodeOptions): Promise<v
       if (field === 'data') data.push(value)
     }
     const payload = data.join('\n')
+    if (event === 'progress') {
+      // 思考提示与正文分开处理：它只更新界面状态，不进入对话内容，也不算生成完成。
+      let reason = payload
+      try {
+        const body = JSON.parse(payload) as { message?: string }
+        reason = body.message || reason
+      } catch {
+        // 兼容服务端直接返回纯文本的情况。
+      }
+      if (reason) options.onProgress?.(reason)
+      return
+    }
     if (event === 'stopped') {
       throw new GenerationStoppedError()
     }

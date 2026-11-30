@@ -26,6 +26,11 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class GenerationSession {
 
     /**
+     * 非业务异常统一展示的失败提示；原始异常只写日志，避免把 NPE、类名和服务器路径暴露给用户。
+     */
+    static final String GENERIC_FAILURE_MESSAGE = "AI 生成中断，请重试";
+
+    /**
      * 生成任务 id，仅用于日志和状态展示。
      */
     private final String generationId = UUID.randomUUID().toString();
@@ -233,6 +238,6 @@ public final class GenerationSession {
                 && StrUtil.isNotBlank(businessException.getMessage())) {
             return businessException.getMessage();
         }
-        return "AI 生成中断，请重试";
+        return GENERIC_FAILURE_MESSAGE;
     }
 }

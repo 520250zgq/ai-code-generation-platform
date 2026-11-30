@@ -193,7 +193,7 @@ class AiGenerationServiceTest {
         assertEquals("AI 生成中断，请重试", service.status(APP_ID).message());
         verify(chatHistoryService, timeout(2_000)).saveMessage(APP_ID, USER_ID,
                 ChatHistoryMessageTypeEnum.AI,
-                ChatHistoryConstant.AI_FAILURE_MESSAGE_PREFIX + "model down");
+                ChatHistoryConstant.AI_FAILURE_MESSAGE_PREFIX + "AI 生成中断，请重试");
         assertPermitReleased();
     }
 

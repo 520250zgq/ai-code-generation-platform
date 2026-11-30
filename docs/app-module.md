@@ -79,7 +79,7 @@
 
 - 用户返回上一页或刷新页面时，浏览器取消订阅，但生成继续写代码、写对话历史、更新预览；
 - 重新进入应用时前端先调用 `/chat/gen/status`，发现 `running=true` 就调用 `/chat/gen/resume` 接管同一轮生成；
-- SSE 事件除原有的数据帧、`done`、`error` 外新增 `stopped`，表示用户主动停止；
+- SSE 事件除原有的数据帧、`done`、`error` 外新增 `progress`（每 3 秒一次的思考提示，不进入对话历史和预览）和 `stopped`（用户主动停止）；
 - 同一应用同时只允许一轮生成，由 `GenerationSessionRegistry` 和 `AiConcurrencyLimiter` 双重保证。
 
 完整的问题定位、锁泄漏根因和实现细节见 [generation-resume.md](./generation-resume.md)。

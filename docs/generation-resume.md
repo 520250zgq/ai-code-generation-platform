@@ -117,15 +117,32 @@ public void unlock(K key) {
 | GET | `/api/app/chat/gen/resume?appId=` | 接管任务：回放已有内容 + 继续推送 |
 | POST | `/api/app/chat/gen/stop?appId=` | 主动停止任务，取消上游模型流 |
 
-SSE 事件协议在原有 `message`（`{"d":"..."}`）/`done`/`error` 基础上新增 `stopped`：
+SSE 事件协议在原有 `message`（`{"d":"..."}`）/`done`/`error` 基础上新增 `progress` 和 `stopped`：
 
+- `progress`：思考提示，例如“正在理解需求并准备生成…”“AI 正在思考并生成代码…（已用时 6 秒）”。
+  只更新页面状态文字，不属于生成内容，不写入对话历史；
 - `error`：模型失败，前端展示失败原因；
 - `stopped`：用户主动停止，前端展示“已停止”，不弹失败提示。
 
 所有 SSE 接口都返回 `Cache-Control: no-cache, no-transform` 和 `X-Accel-Buffering: no`，
 避免 Nginx 缓冲导致“看起来不输出、断线也不感知”。
 
-### 3.4 前端行为
+### 3.4 思考提示与心跳：解决“页面一直空白”的体验
+
+Vue 工程模式通过工具调用写文件。模型在生成工具调用参数（也就是整个文件的源码）时，
+LangChain4j 只会把这段内容交给工具，不会产生可展示的正文；如果只等模型输出，页面可能
+几十秒都停在“正在思考你的想法”，用户无法判断是卡死还是还在生成。
+
+因此 SSE 响应在内容流之外增加一条 `progress` 心跳：
+
+- 连接建立后立即推送一条：新任务显示“正在理解需求并准备生成…”，续传任务显示已运行时间；
+- 之后每 3 秒推送一次“AI 正在思考并生成代码…（已用时 N 秒）”，直到内容流结束；
+- 心跳在 Controller 层合并，不进入 `AiGenerationService` 的内容缓冲区，也不会污染对话历史；
+- 前端用 `onProgress` 更新思考提示（无正文时）和消息状态行（有正文时），让用户始终能看到
+  任务仍在运行；
+- 续传时 Controller 会先读取任务已运行时间，避免重新连接后从“0 秒”重新计时。
+
+### 3.5 前端行为
 
 `AppChatPage.vue` 进入应用、加载完详情和历史后：
 
@@ -140,7 +157,7 @@ SSE 事件协议在原有 `message`（`{"d":"..."}`）/`done`/`error` 基础上�
 
 点击“停止”时，前端同时调用停止接口；仅中止浏览器连接不会停止服务端任务。
 
-### 3.5 兜底与清理
+### 3.6 兜底与清理
 
 - 任务结束后保留 **2 分钟**（`app.ai.generation.session-retention`）供刚刷新的页面回放，之后自动清理；
 - 单轮任务运行超过 **2 小时**会被强制停止，防止模型/工具链卡死时永久占用应用许可；
@@ -162,7 +179,7 @@ mvn -q -Dtest=AiGenerationServiceTest,AiConcurrencyLimiterTest,KeyedSemaphoreTes
 - `stopCancelsGenerationAndReleasesPermit`：停止后不写 AI 回复、许可立即归还；
 - `leaseCanBeClosedFromAnotherThread`：跨线程释放应用许可（本次锁泄漏的回归用例）；
 - `failureSavesMessageAndReleasesPermit`：失败写记录并释放许可；
-- 控制器 `stopped` 事件与续传 SSE 格式。
+- 控制器 `progress` 心跳、`stopped` 事件与续传 SSE 格式。
 
 前端（无需后端）：
 
