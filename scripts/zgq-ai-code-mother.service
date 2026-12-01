@@ -1,0 +1,22 @@
+[Unit]
+Description=zgq-ai-code-mother backend (Spring Boot, prod)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/project/zgq-ai-code-mother-backend
+# Chrome 路径同时供 Mermaid 和封面截图使用；Selenium 驱动不可用时截图代码会回退到
+# `chrome --headless --screenshot`，因此服务器只需要安装 Chrome，不需要额外下载 ChromeDriver。
+ExecStart=/root/.sdkman/candidates/java/current/bin/java -Xms256m -Xmx640m -XX:MaxMetaspaceSize=192m -XX:+ExitOnOutOfMemoryError -Dfile.encoding=UTF-8 -Dapp.screenshot.chrome-binary=/usr/bin/google-chrome-stable -jar /project/zgq-ai-code-mother-backend/zgq-ai-code-mother-0.0.1-SNAPSHOT.jar --spring.profiles.active=prod
+Restart=always
+RestartSec=5
+SuccessExitStatus=143
+TimeoutStopSec=45
+LimitNOFILE=65535
+StandardOutput=append:/project/zgq-ai-code-mother-backend/app.log
+StandardError=append:/project/zgq-ai-code-mother-backend/app.log
+
+[Install]
+WantedBy=multi-user.target

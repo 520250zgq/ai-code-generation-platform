@@ -20,13 +20,42 @@
 
 `WebScreenshotUtils` 的静态代码块在类首次加载时创建唯一的 `ChromeDriver`，后续截图默认复用该实例。
 Selenium Manager 会自动匹配本机 Chrome 并下载对应驱动；如果服务器无法访问 Google 的驱动下载地址，
-可以提前安装 ChromeDriver 并通过 JVM 参数指定：
+**新版本会自动回退到 Chrome 命令行截图**，不再强制依赖 ChromeDriver：
+
+```text
+Chrome --headless=new --no-sandbox --disable-dev-shm-usage
+       --window-size=1280,720 --virtual-time-budget=5000
+       --screenshot=/tmp/xxx.png <部署 URL>
+```
+
+回退逻辑适用于以下场景：
+
+- 服务器只安装了 Chrome，没有安装 ChromeDriver；
+- Selenium Manager 无法联网下载驱动；
+- 容器内以 root 运行，Selenium 启动 Chrome 失败。
+
+可以通过 `/api/health/screenshot` 查看当前截图能力：
+
+```bash
+curl -s http://127.0.0.1:8123/api/health/screenshot
+# {"code":0,"data":{"available":true,"seleniumReady":false,
+#  "chromeBinary":"/usr/bin/google-chrome-stable","error":"..."}}
+```
+
+生产 systemd 单元建议显式指定 Chrome 路径：
+
+```text
+-Dapp.screenshot.chrome-binary=/usr/bin/google-chrome-stable
+```
+
+如果确实需要 Selenium，也可以提前安装 ChromeDriver 并通过 JVM 参数指定：
 
 ```powershell
 mvn spring-boot:run '-Dspring-boot.run.jvmArguments=-Dwebdriver.chrome.driver=C:\tools\chromedriver.exe'
 ```
 
-也可以用 `-Dapp.screenshot.chrome-binary=...` 指定 Chrome 可执行文件。
+也可以用 `-Dapp.screenshot.chrome-binary=...` 指定 Chrome 可执行文件；设置
+`-Dapp.screenshot.mode=cli` 可跳过 Selenium 初始化，直接使用命令行截图（适合没有 ChromeDriver 的服务器）。
 
 ChromeDriver 不是线程安全的，所有截图通过公平锁串行执行。截图流程为：
 
@@ -56,6 +85,10 @@ Chrome 的 `--window-size` 设置的是外层窗口尺寸，无头模式会为�
 | `app.screenshot.jpeg-quality` | `0.7` | JPEG 压缩质量，0-1 |
 | `app.screenshot.output-dir` | `tmp/screenshot` | 本地截图临时目录 |
 | `app.screenshot.chrome-binary` | 自动检测 | Chrome 可执行文件路径 |
+| `app.screenshot.mode` | `auto` | `auto` 优先 Selenium、失败回退 CLI；`cli` 直接使用命令行截图 |
+| `app.screenshot.force-cli` | `false` | 调试用：强制本次截图走命令行模式 |
+| `app.screenshot.cli-timeout-seconds` | `45` | 命令行截图进程超时 |
+| `app.screenshot.virtual-time-budget-millis` | `5000` | 命令行截图推进的页面虚拟时间，等待脚本渲染 |
 | `webdriver.chrome.driver` | Selenium Manager | 手动指定的 ChromeDriver 路径 |
 
 应用停止时，如果本次运行使用过截图，`ScreenshotServiceImpl` 的 `@PreDestroy` 会调用

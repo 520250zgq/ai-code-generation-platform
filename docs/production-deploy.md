@@ -1,0 +1,185 @@
+# 生产环境发布与线上问题排查（旧 jar / SSE / 封面截图）
+
+本文记录 2026-12-01 线上“更新 jar 后断线续传、SSE 流式输出、封面截图仍不正常”的定位与修复，
+并给出以后发布时必须执行的校验步骤。
+
+## 一、线上现象与直接原因
+
+| 现象 | 线上实测 | 结论 |
+| --- | --- | --- |
+| 生成中断后仍被锁 | 同一应用第一轮生成结束后，再发消息返回“该应用正在生成中” | 运行的是**旧 jar**：旧版应用级锁跨线程释放失败会永久泄漏 |
+| SSE 没有新进度/续传 | `GET /api/app/chat/gen/status` 返回 **404** | 新接口只存在于新 jar；线上进程没有更新 |
+| 封面截图为空 | 本地正常，线上无封面 | Selenium 在 Linux 上依赖 ChromeDriver；Selenium Manager 下载驱动常被网络/内存条件阻断 |
+
+关键证据：前端已经更新（页面引用的是最新构建 `assets/index-*.js`），但后端
+`/api/app/chat/gen/status` 是 404。**前端更新成功、后端仍是旧进程**，所以前两项问题不是代码没修，
+而是新 jar 没有真正跑起来。
+
+另外，用 `curl` 直连线上 SSE 时数据是逐步到达的（4 秒约 13KB、8 秒约 19KB），说明
+OpenResty 反向代理的流式转发正常；旧后端只是缺少新版的 `progress` 心跳、状态查询和续传接口。
+
+## 二、为什么“上传了新 jar”却没有生效
+
+Linux 上覆盖正在运行的 jar 不会改变已经启动的 JVM：旧进程继续使用内存里的旧代码。
+更隐蔽的是下面两种情况：
+
+1. **只上传、没重启**：文件时间变了，进程还是旧的。
+2. **旧 nohup 进程占着 8123**：早期用 `nohup java -jar ... &` 启动过，后来虽然配置了 systemd，
+   但旧进程没有退出。此时 `systemctl restart` 启动的新进程绑定 8123 失败并退出，
+   **旧进程继续服务**。旧版 `restart.sh` 只检查“8123 有没有在监听”，于是误报“启动成功”。
+
+服务单元 `ExecStart` 还写死了 jar 路径；如果上传的新 jar 文件名不同，systemd 仍然启动旧文件。
+
+## 三、修复后的发布方式（推荐）
+
+仓库里的 [scripts/restart-prod.sh](../scripts/restart-prod.sh) 已重写为带校验的发布脚本。
+
+**第一次使用前先把脚本和 systemd 单元同步到服务器**：
+
+```bash
+# 本地执行：上传脚本和单元文件
+scp scripts/restart-prod.sh root@SERVER:/project/zgq-ai-code-mother-backend/restart.sh
+scp scripts/zgq-ai-code-mother.service root@SERVER:/etc/systemd/system/zgq-ai-code-mother.service
+
+# 服务器执行
+chmod +x /project/zgq-ai-code-mother-backend/restart.sh
+systemctl daemon-reload
+```
+
+之后每次发布：
+
+```bash
+# 1) 本机构建（会自动生成 META-INF/build-info.properties）
+mvn -q -DskipTests package
+
+# 2) 上传 jar 到服务器（示例路径）
+scp target/zgq-ai-code-mother-0.0.1-SNAPSHOT.jar root@SERVER:/tmp/new.jar
+
+# 3) 服务器上执行 deploy 子命令
+cd /project/zgq-ai-code-mother-backend
+./restart.sh deploy /tmp/new.jar
+```
+
+`deploy` 会依次完成：
+
+1. 校验新 jar 是完整 zip，并备份旧 jar；
+2. 按 systemd 单元里实际的 `-jar` 路径安装新 jar；
+3. `systemctl stop` 后**清理所有占用 8123 的本项目旧进程**（包括 nohup 残留）；
+4. `systemctl start`，等待服务 active；
+5. 校验 8123 的监听 PID **等于 systemd MainPID**，防止“旧进程占端口、新进程没起来”；
+6. 请求 `/api/app/chat/gen/status?appId=1`，必须是 `40100`；旧 jar 会返回 404，直接判定发布失败；
+7. 打印 `/api/health/version` 的构建时间和启动时间，以及 `/api/health/screenshot` 的截图能力。
+
+如果 systemd 单元不存在，脚本自动退回 nohup 模式，同样做上述校验。
+
+### systemd 单元需要同步更新
+
+把 [scripts/zgq-ai-code-mother.service](../scripts/zgq-ai-code-mother.service) 覆盖到
+`/etc/systemd/system/zgq-ai-code-mother.service` 后执行：
+
+```bash
+systemctl daemon-reload
+systemctl restart zgq-ai-code-mother
+```
+
+新单元在 `ExecStart` 中增加了：
+
+```text
+-Dapp.screenshot.chrome-binary=/usr/bin/google-chrome-stable
+```
+
+如果服务器 Chrome 不在这个路径，改成实际路径（`which google-chrome-stable`）。
+
+### 没有新脚本时的手工兜底
+
+```bash
+systemctl stop zgq-ai-code-mother
+# 确认 8123 没有被旧进程占用；有输出就 kill 掉，命令必须是本项目的 java -jar
+ss -lntp | grep 8123
+# 把新 jar 覆盖到 ExecStart 里的实际路径，然后启动
+systemctl start zgq-ai-code-mother
+
+curl -s http://127.0.0.1:8123/api/health/version
+# 必须能拿到 buildTime/startedAt
+
+curl -s "http://127.0.0.1:8123/api/app/chat/gen/status?appId=1"
+# 新 jar：{"code":40100,...}；旧 jar：404
+```
+
+## 四、封面截图为空的处理
+
+线上截图链路是：部署应用 → 异步启动无头 Chrome 打开部署 URL → 截图 → 上传 COS → 回填封面。
+Linux 服务器常见失败原因是 **ChromeDriver 下载失败**（Selenium Manager 访问 Google 存储受限），
+而不是 Chrome 本身没装。
+
+新版本 `WebScreenshotUtils` 增加了 **Chrome 命令行截图兜底**：
+
+```text
+Selenium 驱动可用 → Selenium 截图
+Selenium 驱动不可用 → chrome --headless=new --no-sandbox --screenshot=... URL
+```
+
+因此生产服务器只需要安装 Chrome，不再强制要求 ChromeDriver。发布后检查：
+
+```bash
+# 在服务器上执行
+curl -s http://127.0.0.1:8123/api/health/screenshot
+```
+
+返回示例：
+
+```json
+{"code":0,"data":{"available":true,"seleniumReady":false,
+ "chromeBinary":"/usr/bin/google-chrome-stable","error":"..."}}
+```
+
+- `available=true`：截图能力正常（即使是命令行模式）；
+- `available=false`：按 `error` 安装 Chrome 或配置 `-Dapp.screenshot.chrome-binary`；
+- 如果 `available=true` 但部署后仍没有封面，继续检查：
+  1. 服务器能否访问部署 URL：`curl -I http://<服务器IP>/dist/<deployKey>/`；
+  2. COS 配置是否正确：`app.cos.secret-id/secret-key/region/bucket`；
+  3. 应用日志中的 `生成并上传网页截图失败` / `部署后生成应用封面失败`。
+
+截图失败只影响封面，不影响部署本身；修复截图能力后重新点一次“部署应用”即可回填封面。
+
+## 五、SSE / 断线续传的线上检查
+
+新 jar 生效后：
+
+```bash
+# 1. 状态接口存在且未登录返回 40100
+curl -s "http://127.0.0.1:8123/api/app/chat/gen/status?appId=1"
+
+# 2. 生成时观察 SSE 是否逐步输出，以及是否有 progress 心跳
+curl -N -b cookies.txt \
+  "http://<服务器IP>/api/app/chat/gen/code?appId=<id>&message=..."
+# 正常应看到 data:{"d":"..."} 持续到达，以及 event:progress / done
+```
+
+若线上出现“连接建立了但长时间没有数据”，检查 OpenResty 站点配置：
+
+```nginx
+location ^~ /api {
+    proxy_pass http://127.0.0.1:8123;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_buffering off;          # SSE 必须关闭缓冲
+    proxy_cache off;
+    proxy_read_timeout 30m;       # 不小于最长生成时间
+    proxy_send_timeout 30m;
+}
+```
+
+后端已经返回 `X-Accel-Buffering: no` 和 `Cache-Control: no-cache, no-transform`，
+但代理层显式 `proxy_buffering off` 更稳妥。
+
+## 六、发布后验收清单
+
+1. `systemctl is-active zgq-ai-code-mother` = active；
+2. `ss -lntp | grep 8123` 的 PID = `systemctl show -p MainPID --value`；
+3. `/api/health/version` 的 `buildTime` 是本次构建时间；
+4. `/api/app/chat/gen/status` 返回 `40100`，不是 404；
+5. `/api/health/screenshot` 的 `available=true`；
+6. 浏览器实际生成一次：首屏 1 秒左右开始出现内容，生成期间状态行有“已用时 N 秒”；
+7. 生成中返回上一页再进入，仍在生成则自动接管；停止后可以立即重新生成；
+8. 部署一个应用，确认 `/dist/<deployKey>/` 可访问且封面回填成功。

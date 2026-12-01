@@ -195,4 +195,37 @@ class WebScreenshotUtilsTest {
             }
         }
     }
+
+    /**
+     * 服务器上 Selenium Manager 可能无法下载 ChromeDriver，此时必须能回退到 Chrome 命令行截图。
+     */
+    @Test
+    void screenshotSucceedsWithChromeCliFallback() throws Exception {
+        assumeTrue(WebScreenshotUtils.isChromeBinaryAvailable(), "本机没有 Chrome，跳过命令行截图测试");
+        String previous = System.getProperty("app.screenshot.force-cli");
+        System.setProperty("app.screenshot.force-cli", "true");
+        String screenshotPath = null;
+        try (LocalHtmlServer server = LocalHtmlServer.start(RED_PAGE)) {
+            screenshotPath = WebScreenshotUtils.screenshot(server.url());
+
+            File screenshotFile = new File(screenshotPath);
+            assertTrue(screenshotFile.isFile());
+            assertEquals("jpg", FileUtil.extName(screenshotFile).toLowerCase());
+            BufferedImage image = ImageIO.read(screenshotFile);
+            assertNotNull(image);
+            assertEquals(1280, image.getWidth());
+            assertEquals(720, image.getHeight());
+            Color pixel = new Color(image.getRGB(20, 20));
+            assertTrue(pixel.getRed() > 150, "命令行截图的页面背景应为红色：" + pixel);
+        } finally {
+            if (previous == null) {
+                System.clearProperty("app.screenshot.force-cli");
+            } else {
+                System.setProperty("app.screenshot.force-cli", previous);
+            }
+            if (screenshotPath != null) {
+                FileUtil.del(screenshotPath);
+            }
+        }
+    }
 }

@@ -21,10 +21,18 @@ import org.openqa.selenium.support.ui.WebDriverWait;
 
 import java.io.File;
 import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -86,6 +94,19 @@ public final class WebScreenshotUtils {
     private static final float JPEG_QUALITY = readJpegQuality();
 
     /**
+     * Chrome 命令行截图超时。生产服务器上 Chrome 可能因内存不足或页面脚本挂起而不退出，
+     * 必须由 Java 侧兜底结束进程。
+     */
+    private static final Duration CLI_SCREENSHOT_TIMEOUT = Duration.ofSeconds(
+            readPositiveInt("app.screenshot.cli-timeout-seconds", 45));
+
+    /**
+     * Chrome 命令行截图前推进的虚拟时间，给页面脚本留出执行和渲染时间。
+     */
+    private static final int CLI_VIRTUAL_TIME_BUDGET_MILLIS =
+            readPositiveInt("app.screenshot.virtual-time-budget-millis", 5000);
+
+    /**
      * 串行化共享驱动上的导航与截图操作。
      */
     private static final ReentrantLock DRIVER_LOCK = new ReentrantLock(true);
@@ -108,13 +129,21 @@ public final class WebScreenshotUtils {
     static {
         ChromeDriver initializedDriver = null;
         String error = null;
-        try {
-            initializedDriver = initChromeDriver();
-            log.info("网页截图驱动初始化完成，窗口尺寸：{}x{}", VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
-        } catch (Exception e) {
-            error = StrUtil.blankToDefault(e.getMessage(), e.getClass().getSimpleName());
-            log.error("初始化网页截图驱动失败，截图功能不可用。请确认已安装 Chrome，"
-                    + "或通过 -Dapp.screenshot.chrome-binary 指定浏览器路径", e);
+        boolean cliMode = "cli".equalsIgnoreCase(
+                System.getProperty("app.screenshot.mode", "auto").trim());
+        if (cliMode) {
+            error = "已配置命令行截图模式";
+            log.info("网页截图使用 Chrome 命令行模式");
+        } else {
+            try {
+                initializedDriver = initChromeDriver();
+                log.info("网页截图驱动初始化完成，窗口尺寸：{}x{}", VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+            } catch (Exception e) {
+                error = StrUtil.blankToDefault(e.getMessage(), e.getClass().getSimpleName());
+                // Selenium 驱动依赖 Selenium Manager 下载 ChromeDriver，国内服务器经常无法访问
+                // Google 的驱动存储。这里不直接判定截图不可用，截图时会自动回退到 chrome --screenshot。
+                log.warn("初始化 Selenium 网页截图驱动失败，将回退到 Chrome 命令行截图：{}", error);
+            }
         }
         chromeDriver = initializedDriver;
         initializationError = error;
@@ -132,7 +161,11 @@ public final class WebScreenshotUtils {
     }
 
     /**
-     * 使用默认的共享驱动生成网页截图，返回压缩后的 JPEG 绝对路径。
+     * 生成网页截图，返回压缩后的 JPEG 绝对路径。
+     *
+     * <p>优先复用 Selenium 共享驱动；驱动初始化失败（服务器无法下载 ChromeDriver 是最常见的
+     * 原因）时自动回退到 {@code chrome --headless --screenshot}。两条路径都只依赖已安装的
+     * Chrome，因此生产服务器不需要额外准备 ChromeDriver。</p>
      *
      * @param webUrl 已部署网页的访问地址
      * @return 压缩后的图片文件绝对路径
@@ -143,7 +176,15 @@ public final class WebScreenshotUtils {
         }
         DRIVER_LOCK.lock();
         try {
-            ChromeDriver driver = requireDriver();
+            ChromeDriver driver = chromeDriver;
+            boolean forceCli = Boolean.parseBoolean(
+                    System.getProperty("app.screenshot.force-cli", "false"));
+            if (forceCli || driver == null) {
+                if (!forceCli) {
+                    log.warn("Selenium 截图驱动不可用，改用 Chrome 命令行截图：{}", webUrl);
+                }
+                return screenshotWithChromeCli(webUrl.trim());
+            }
             String targetUrl = webUrl.trim();
             log.info("开始生成网页截图：{}", targetUrl);
             try {
@@ -179,6 +220,93 @@ public final class WebScreenshotUtils {
             throw new BusinessException(ErrorCode.OPERATION_ERROR, "生成网页截图失败：" + e.getMessage());
         } finally {
             DRIVER_LOCK.unlock();
+        }
+    }
+
+    /**
+     * 使用 Chrome 命令行直接截图，不依赖 ChromeDriver。
+     *
+     * <p>适用于服务器不能访问 Selenium Manager 驱动下载地址、或只安装了 Chrome 的场景。</p>
+     *
+     * @param webUrl 已规范化的 http/https 地址
+     * @return 压缩后的 JPEG 绝对路径
+     */
+    static String screenshotWithChromeCli(String webUrl) {
+        String chromeBinary = resolveChromeBinary();
+        if (StrUtil.isBlank(chromeBinary)) {
+            String seleniumReason = StrUtil.blankToDefault(initializationError, "Selenium 驱动未初始化");
+            throw new BusinessException(ErrorCode.SYSTEM_ERROR,
+                    "网页截图不可用：" + seleniumReason
+                            + "；且未找到 Chrome，请安装 Chrome 或配置 -Dapp.screenshot.chrome-binary");
+        }
+        File pngFile = new File(buildScreenshotPath(".png"));
+        FileUtil.mkParentDirs(pngFile);
+        Path profileDir = Paths.get(AppConstant.SCREENSHOT_ROOT_DIR,
+                "chrome-profile-" + IdUtil.fastSimpleUUID());
+        File logFile = new File(pngFile.getAbsolutePath() + ".log");
+        try {
+            List<String> command = new ArrayList<>();
+            command.add(chromeBinary);
+            command.add("--headless=new");
+            command.add("--disable-gpu");
+            command.add("--hide-scrollbars");
+            command.add("--mute-audio");
+            command.add("--no-first-run");
+            command.add("--disable-extensions");
+            command.add("--disable-background-networking");
+            command.add("--force-device-scale-factor=1");
+            command.add("--lang=zh-CN");
+            command.add("--window-size=" + VIEWPORT_WIDTH + "," + VIEWPORT_HEIGHT);
+            command.add("--virtual-time-budget=" + CLI_VIRTUAL_TIME_BUDGET_MILLIS);
+            command.add("--user-data-dir=" + profileDir.toAbsolutePath());
+            if (isLinux()) {
+                command.add("--no-sandbox");
+                command.add("--disable-dev-shm-usage");
+            }
+            command.add("--screenshot=" + pngFile.getAbsolutePath());
+            command.add(webUrl);
+            log.info("开始使用 Chrome 命令行生成网页截图：{}", webUrl);
+            Process process = new ProcessBuilder(command)
+                    .redirectErrorStream(true)
+                    .redirectOutput(logFile)
+                    .start();
+            boolean finished;
+            try {
+                finished = process.waitFor(CLI_SCREENSHOT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                process.destroyForcibly();
+                throw new BusinessException(ErrorCode.OPERATION_ERROR, "等待 Chrome 截图时被中断");
+            }
+            if (!finished) {
+                process.destroyForcibly();
+                throw new BusinessException(ErrorCode.OPERATION_ERROR,
+                        "Chrome 截图超时（" + CLI_SCREENSHOT_TIMEOUT.toSeconds() + " 秒）");
+            }
+            int exitCode = process.exitValue();
+            if (exitCode != 0 || !pngFile.isFile() || pngFile.length() == 0) {
+                throw new BusinessException(ErrorCode.OPERATION_ERROR,
+                        "Chrome 截图失败（exit=" + exitCode + "）：" + readChromeLog(logFile));
+            }
+            String jpegPath = buildScreenshotPath(".jpg");
+            try {
+                compressImage(pngFile.getAbsolutePath(), jpegPath);
+            } finally {
+                FileUtil.del(pngFile);
+            }
+            log.info("Chrome 命令行截图生成完成：{}", jpegPath);
+            return jpegPath;
+        } catch (BusinessException e) {
+            FileUtil.del(pngFile);
+            throw e;
+        } catch (Exception e) {
+            FileUtil.del(pngFile);
+            log.error("Chrome 命令行截图失败：{}", webUrl, e);
+            throw new BusinessException(ErrorCode.OPERATION_ERROR,
+                    "Chrome 命令行截图失败：" + e.getMessage());
+        } finally {
+            FileUtil.del(logFile);
+            FileUtil.del(profileDir.toFile());
         }
     }
 
@@ -344,12 +472,144 @@ public final class WebScreenshotUtils {
     }
 
     /**
-     * 判断共享驱动是否可用；初始化失败或已经关闭时返回 false。
+     * 判断 Selenium 共享驱动是否可用。
      *
-     * @return 驱动是否可用
+     * @return Selenium 驱动是否可用
      */
     public static boolean isDriverAvailable() {
         return chromeDriver != null;
+    }
+
+    /**
+     * 判断截图能力是否可用：Selenium 驱动或 Chrome 命令行满足任意一个即可。
+     *
+     * @return 是否能够生成截图
+     */
+    public static boolean isScreenshotAvailable() {
+        return chromeDriver != null || resolveChromeBinary() != null;
+    }
+
+    /**
+     * 截图能力诊断信息，供 /api/health/screenshot 和发布脚本使用。
+     *
+     * <p>首次访问会触发本类初始化；Selenium 初始化失败时会记录原因，但 Chrome 命令行仍可能可用。</p>
+     *
+     * @return 诊断信息
+     */
+    public static Map<String, Object> diagnostics() {
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("available", isScreenshotAvailable());
+        data.put("seleniumReady", chromeDriver != null);
+        data.put("mode", System.getProperty("app.screenshot.mode", "auto"));
+        data.put("chromeBinary", StrUtil.blankToDefault(resolveChromeBinary(), ""));
+        data.put("error", StrUtil.maxLength(StrUtil.blankToDefault(initializationError, ""), 300));
+        return data;
+    }
+
+    /**
+     * 本机是否找到了可执行的 Chrome（供测试和诊断使用）。
+     *
+     * @return 找到返回 true
+     */
+    static boolean isChromeBinaryAvailable() {
+        return StrUtil.isNotBlank(resolveChromeBinary());
+    }
+
+    /**
+     * 解析 Chrome 可执行文件。
+     *
+     * <p>优先级：系统属性 {@code app.screenshot.chrome-binary} → 环境变量
+     * {@code CHROME_BIN}/{@code GOOGLE_CHROME_BIN} → 常见安装路径 → PATH。
+     * 生产环境建议通过 systemd 的 JVM 参数显式指定，避免自动探测失败。</p>
+     *
+     * @return Chrome 可执行文件路径；未找到返回 null
+     */
+    static String resolveChromeBinary() {
+        String configured = System.getProperty("app.screenshot.chrome-binary");
+        if (StrUtil.isNotBlank(configured)) {
+            String value = configured.trim();
+            // 只配置了命令名（例如 google-chrome-stable）时交给 ProcessBuilder 从 PATH 查找。
+            if (!value.contains("/") && !value.contains("\\")) {
+                return value;
+            }
+            if (Files.isExecutable(Paths.get(value))) {
+                return value;
+            }
+            log.warn("配置的 Chrome 路径不可执行：{}", value);
+        }
+        for (String envName : List.of("CHROME_BIN", "GOOGLE_CHROME_BIN")) {
+            String value = System.getenv(envName);
+            if (StrUtil.isBlank(value)) {
+                continue;
+            }
+            if (Files.isExecutable(Paths.get(value.trim()))) {
+                return value.trim();
+            }
+        }
+        for (String candidate : chromeCandidatePaths()) {
+            if (Files.isExecutable(Paths.get(candidate))) {
+                return candidate;
+            }
+        }
+        String pathEnv = System.getenv("PATH");
+        if (StrUtil.isNotBlank(pathEnv)) {
+            for (String dir : pathEnv.split(File.pathSeparator)) {
+                for (String name : chromeCommandNames()) {
+                    Path candidate = Paths.get(dir, name);
+                    if (Files.isExecutable(candidate)) {
+                        return candidate.toString();
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 各平台常见 Chrome 安装路径。
+     */
+    private static List<String> chromeCandidatePaths() {
+        return List.of(
+                "/usr/bin/google-chrome-stable",
+                "/usr/bin/google-chrome",
+                "/usr/bin/chromium",
+                "/usr/bin/chromium-browser",
+                "/snap/bin/chromium",
+                "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+                "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+    }
+
+    /**
+     * PATH 中常见的 Chrome 命令名。
+     */
+    private static List<String> chromeCommandNames() {
+        return List.of("google-chrome-stable", "google-chrome", "chromium", "chromium-browser",
+                "chrome", "chrome.exe");
+    }
+
+    /**
+     * 读取 Chrome 命令行输出并截断，避免把整段日志放进异常信息。
+     */
+    private static String readChromeLog(File logFile) {
+        try {
+            if (logFile == null || !logFile.isFile()) {
+                return "无输出";
+            }
+            String text = FileUtil.readUtf8String(logFile)
+                    .replaceAll("\\s+", " ")
+                    .trim();
+            return StrUtil.maxLength(StrUtil.blankToDefault(text, "无输出"), 300);
+        } catch (Exception e) {
+            return "读取 Chrome 日志失败";
+        }
+    }
+
+    /**
+     * 当前是否 Linux；Linux 下的 Chrome 需要额外关闭沙箱和 /dev/shm 依赖。
+     */
+    private static boolean isLinux() {
+        return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("linux");
     }
 
     /**
@@ -450,18 +710,6 @@ public final class WebScreenshotUtils {
             // 调整视口失败时仍可截图，只是尺寸可能略小于配置值，不能阻止驱动初始化。
             log.warn("调整截图视口失败，将使用浏览器默认视口：{}", e.getMessage());
         }
-    }
-
-    /**
-     * 获取共享驱动，初始化失败时给出明确提示。
-     */
-    private static ChromeDriver requireDriver() {
-        ChromeDriver driver = chromeDriver;
-        if (driver == null) {
-            String reason = StrUtil.isBlank(initializationError) ? "驱动未初始化" : initializationError;
-            throw new BusinessException(ErrorCode.SYSTEM_ERROR, "网页截图驱动不可用：" + reason);
-        }
-        return driver;
     }
 
     /**

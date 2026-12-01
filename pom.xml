@@ -186,6 +186,17 @@
             <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>
+                <executions>
+                    <!--
+                      生成 META-INF/build-info.properties，供 /api/health/version 返回构建时间。
+                      发布后可以用它确认“服务器上运行的到底是哪一次构建”，避免旧进程继续占用端口。
+                    -->
+                    <execution>
+                        <goals>
+                            <goal>build-info</goal>
+                        </goals>
+                    </execution>
+                </executions>
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
