@@ -150,6 +150,25 @@ test('handles a partial property before the next file begins', () => {
   assertSafeHtml(html)
 })
 
+test('recovers unescaped HTML quotes and trailing Markdown separators', () => {
+  const htmlCode = '<!DOCTYPE html><html><body class="hero">你好</body></html>'
+  const raw = `{"htmlCode":"${htmlCode}","description":"页面说明"}\n---\n`
+
+  assert.deepEqual(parseGeneratedResponse(raw), { htmlCode, description: '页面说明' })
+  const html = renderGeneratedResponse(raw)
+  assert.match(html, /index\.html/)
+  assert.match(html, /hljs-tag/)
+  assert.match(html, /hljs-attr/)
+  assert.doesNotMatch(html, /"htmlCode"\s*:/)
+  assertSafeHtml(html)
+})
+
+test('keeps rendering an unclosed value that contains raw HTML quotes', () => {
+  const raw = '{"htmlCode":"<div class="hero">正在生成'
+  assert.deepEqual(parseGeneratedResponse(raw), { htmlCode: '<div class="hero">正在生成' })
+  assert.match(renderGeneratedResponse(raw), /language-html/)
+})
+
 test('keeps ordinary Markdown and code fences out of JSON extraction', () => {
   const samples = [
     '# 实现说明\n\n这里是 **普通说明**。',

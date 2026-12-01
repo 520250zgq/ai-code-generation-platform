@@ -157,7 +157,47 @@ curl -s http://127.0.0.1:8123/api/health/screenshot
 
 截图失败只影响封面，不影响部署本身；修复截图能力后重新点一次“部署应用”即可回填封面。
 
-## 五、SSE / 断线续传的线上检查
+## 五、首次生成失败：模型输出被截断
+
+**现象**：第一次输入提示词后，助手消息先显示“生成说明 + 正在生成页面代码”，随后代码区只出现半截
+HTML/CSS，最后报：
+
+```text
+AI 返回的 JSON 代码不完整或格式错误（可能达到输出长度上限），请重试；
+必须包含字段：htmlCode、description
+```
+
+**根因**（不是 SSE 传输问题）：
+
+1. `streaming-chat-model.timeout` 默认 120s。复杂页面在线上可能生成超过 2 分钟，HTTP 客户端
+   超时后流被切断，只剩半份 JSON；
+2. 代码生成模型单次输出有上限（通常约 8K token / 3 万字符）。要求一次生成完整 HTML + CSS + JS
+   时，复杂提示词很容易在 CSS 中途被截断；
+3. 模型偶尔会把 HTML 里的双引号原样塞进 JSON 字符串，或在末尾多输出 `---`，严格 Jackson 解析
+   会失败；
+4. 之前前端/后端都只做严格解析，所以用户只能看到半截代码和错误。
+
+**修复**：
+
+- `application.yml` 中流式/同步/推理模型超时改为 10 分钟（`STREAMING_AI_TIMEOUT` 等可覆盖）；
+- 提示词增加**输出预算**：HTML 模式 htmlCode ≤ 18,000 字符；多文件模式三文件合计 ≤ 20,000 字符，
+  并要求优先保证 `</html>` 完整闭合，删减装饰性动画/次要 section，而不是截断核心代码；
+- `CodeJsonParser` 增加宽松恢复：严格 JSON 失败后按字段扫描，能修复未转义引号和尾部 `---`；
+  但**缺少 `</html>` 的截断内容仍然拒绝保存**，避免把半份网站写进预览；
+- 前端 `generatedResponse.ts` 同步放宽字符串读取，流式过程中即使模型输出了未转义 HTML 引号，
+  也能持续显示代码块。
+
+线上验证（2026-12-01）：
+
+```text
+“做一个周杰伦有关的网站”   → 59s 完成，AI 消息 19,791 字符，状态 COMPLETED
+“做一个漫天星,玫瑰的网站”   → 59.7s 完成，AI 消息 18,981 字符，状态 COMPLETED
+```
+
+如果之后仍偶发截断，优先检查提示词预算是否被改大、模型是否被换成了输出上限更小的版本；
+不要只靠调大 `max-tokens`，部分模型服务端会强制限制在 8K。
+
+## 六、SSE / 断线续传的线上检查
 
 新 jar 生效后：
 
@@ -188,7 +228,7 @@ location ^~ /api {
 后端已经返回 `X-Accel-Buffering: no` 和 `Cache-Control: no-cache, no-transform`，
 但代理层显式 `proxy_buffering off` 更稳妥。
 
-## 六、发布后验收清单
+## 七、发布后验收清单
 
 1. `systemctl is-active zgq-ai-code-mother` = active；
 2. `ss -lntp | grep 8123` 的 PID = `systemctl show -p MainPID --value`；
@@ -199,17 +239,22 @@ location ^~ /api {
 7. 生成中返回上一页再进入，仍在生成则自动接管；停止后可以立即重新生成；
 8. 部署一个应用，确认 `/dist/<deployKey>/` 可访问且封面回填成功。
 
-## 七、本次线上已执行的变更（2026-12-01）
+## 八、本次线上已执行的变更（2026-12-01）
 
-- 新 jar（构建时间 `2026-12-01T07:25:02Z`，不含 `application-prod.yml`）安装到
+- 新 jar（构建时间 `2026-12-01T08:35:52Z`，不含 `application-prod.yml`）安装到
   `/project/zgq-ai-code-mother-backend/zgq-ai-code-mother-0.0.1-SNAPSHOT.jar`；
 - 生产配置移到 `/project/zgq-ai-code-mother-backend/config/application-prod.yml`（权限 600）。
   新 jar 不再包含密钥，后续发布**不要删除这个 config 目录**；
+  其中 `chat-model/streaming-chat-model/reasoning-streaming-chat-model.timeout` 已设为 `10m`；
 - systemd 单元启用 `-Dapp.screenshot.chrome-binary=/usr/bin/google-chrome-stable`
   和 `-Dapp.screenshot.mode=cli`；
 - 服务器新增 2GB `/swapfile` 并写入 `/etc/fstab`。2GB 内存的机器上无头 Chrome 需要额外
   内存，删除 swap 可能导致截图被 OOM 终止；
+- 前端已更新为包含宽松解析的构建（`assets/index-83lQEcWl.js`）；
+- 提示词资源已打补丁到运行中的 jar（2026-12-01 16:44）：增加输出预算、收紧 JSON 转义要求；
+- `CodeJsonParser` / `generatedResponse.ts` 已加入宽松 JSON 恢复，但仍拒绝缺少 `</html>` 的截断页面；
 - 旧 jar 备份保留为 `zgq-ai-code-mother-0.0.1-SNAPSHOT.jar.bak.*`，确认稳定后可清理；
 - 线上验证：`/api/health/version` 返回新构建时间，`/api/app/chat/gen/status` 返回 40100，
-  生成中断开 SSE 后 `resume` 能回放并完成，重新部署应用后封面已回填 COS。
+  生成中断开 SSE 后 `resume` 能回放并完成，首次输入提示词能在约 60 秒内完整生成并回填代码，
+  部署应用后封面已回填 COS。
 

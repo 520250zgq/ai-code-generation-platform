@@ -228,6 +228,9 @@ knife4j:
 
 langchain4j:
   open-ai:
+    # 同步模型：结构化解析、非流式代码生成和工作流使用。
+    chat-model:
+      timeout: ${CHAT_AI_TIMEOUT:10m}
     streaming-chat-model:
       base-url: https://api.deepseek.com
       # 真实密钥放在本地 application-local.yml 或环境变量 DEEPSEEK_API_KEY 中。
@@ -235,6 +238,9 @@ langchain4j:
       model-name: deepseek-chat
       # 带对话记忆的二次改写会重新输出完整 HTML/CSS/JS，8K 容易在 CSS 中途截断。
       max-tokens: 16384
+      # 流式生成整页代码可能持续数分钟；120s 会在模型正常生成到一半时强行超时，
+      # 留下不完整 JSON，前端只会看到“JSON 代码不完整”。默认放宽到 10 分钟。
+      timeout: ${STREAMING_AI_TIMEOUT:10m}
       log-requests: true
       log-responses: true
     # 智能路由：分类任务只需要输出一个枚举值，使用独立的小模型/低输出上限降低创建应用的成本和延迟。
@@ -257,6 +263,6 @@ langchain4j:
       model-name: deepseek-chat
       # deepseek-chat 单次输出上限为 8K；工具调用每次只写一个文件，8K 足够一轮使用。
       max-tokens: 8192
-      timeout: 180s
+      timeout: ${REASONING_AI_TIMEOUT:10m}
       log-requests: false
       log-responses: false

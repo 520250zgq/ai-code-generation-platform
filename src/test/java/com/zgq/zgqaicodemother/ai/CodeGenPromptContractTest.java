@@ -26,7 +26,8 @@ class CodeGenPromptContractTest {
         assertTrue(prompt.contains(ELEMENT_BLOCK_TITLE), "HTML 提示词必须约定元素信息块格式");
         assertTrue(prompt.contains("只修改与用户要求相关的元素"), "必须限制修改范围");
         assertTrue(prompt.contains("完整的 HTML 文件"), "修改时必须重新输出完整 HTML");
-        assertTrue(prompt.contains("最多输出 1 个 HTML 代码块"), "必须限制代码块数量，避免解析错误");
+        assertTrue(prompt.contains("最多输出 1 个 JSON 对象"), "必须限制 JSON 对象数量，避免解析错误");
+        assertTrue(prompt.contains("所有双引号必须转义"), "必须要求转义 HTML 中的双引号");
     }
 
     @Test
@@ -36,7 +37,8 @@ class CodeGenPromptContractTest {
         assertTrue(prompt.contains(ELEMENT_BLOCK_TITLE), "多文件提示词必须约定元素信息块格式");
         assertTrue(prompt.contains("只修改与用户要求相关的元素"), "必须限制修改范围");
         assertTrue(prompt.contains("完整的 index.html、style.css、script.js"), "修改时必须输出三个完整文件");
-        assertTrue(prompt.contains("每种语言最多 1 个代码块"), "必须限制代码块数量，避免解析错误");
+        assertTrue(prompt.contains("每种语言最多 1 个 JSON 字段"), "必须限制同类字段数量，避免解析错误");
+        assertTrue(prompt.contains("所有双引号必须转义"), "必须要求转义代码中的双引号");
     }
 
     @Test

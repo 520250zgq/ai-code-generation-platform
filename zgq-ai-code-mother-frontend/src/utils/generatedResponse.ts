@@ -11,12 +11,32 @@ const fieldNames = new Set(['htmlCode', 'cssCode', 'jsCode', 'description'])
 const fence = String.fromCharCode(96).repeat(3)
 const slash = String.fromCharCode(92)
 
-function readString(source: string, start: number) {
+function nextNonWhitespace(source: string, start: number) {
+  let index = start
+  while (index < source.length && /\s/.test(source[index])) index += 1
+  return index
+}
+
+/**
+ * Reads a JSON string. Values are read leniently because models sometimes put raw HTML
+ * quotes inside htmlCode (class="hero"), which makes the enclosing JSON invalid. A quote
+ * only closes the value when the next non-whitespace character is `,` or `}`; otherwise it
+ * is treated as part of the code. Keys still close on the first quote.
+ */
+function readString(source: string, start: number, lenientValue = false) {
   let value = ''
 
   for (let index = start + 1; index < source.length; index += 1) {
     const character = source[index]
-    if (character === '"') return { value, end: index + 1, complete: true }
+    if (character === '"') {
+      if (!lenientValue) return { value, end: index + 1, complete: true }
+      const next = nextNonWhitespace(source, index + 1)
+      if (next >= source.length || source[next] === ',' || source[next] === '}') {
+        return { value, end: next, complete: true }
+      }
+      value += '"'
+      continue
+    }
     if (character !== slash) {
       value += character
       continue
@@ -121,7 +141,7 @@ export function parseGeneratedResponse(raw: string): GeneratedResponse | null {
     while (/\s/.test(source[position] ?? '') && position < source.length) position += 1
     if (source[position] !== '"') break
 
-    const value = readString(source, position)
+    const value = readString(source, position, true)
     if (fieldNames.has(key.value)) {
       fields[key.value as keyof GeneratedResponse] = value.value
     }
