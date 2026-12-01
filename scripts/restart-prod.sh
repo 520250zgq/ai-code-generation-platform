@@ -153,11 +153,8 @@ verify_service() {
   if version_json="$(curl -fsS -m 5 "$VERSION_URL" 2>/dev/null)"; then
     log "版本信息：$version_json"
   fi
-  if curl -fsS -m 15 "$SCREENSHOT_URL" >/tmp/zgq-screenshot-status.json 2>/dev/null; then
-    log "截图能力：$(cat /tmp/zgq-screenshot-status.json)"
-  else
-    log "截图能力：接口不可用或初始化超时（可稍后单独执行 curl $SCREENSHOT_URL 查看）"
-  fi
+  # 不在这里自动触发截图初始化：Chrome 首次启动会占用较多内存，交给运维按需检查。
+  log "封面截图能力可单独检查：curl -s $SCREENSHOT_URL"
 }
 
 start_service() {
