@@ -198,3 +198,18 @@ location ^~ /api {
 6. 浏览器实际生成一次：首屏 1 秒左右开始出现内容，生成期间状态行有“已用时 N 秒”；
 7. 生成中返回上一页再进入，仍在生成则自动接管；停止后可以立即重新生成；
 8. 部署一个应用，确认 `/dist/<deployKey>/` 可访问且封面回填成功。
+
+## 七、本次线上已执行的变更（2026-12-01）
+
+- 新 jar（构建时间 `2026-12-01T07:25:02Z`，不含 `application-prod.yml`）安装到
+  `/project/zgq-ai-code-mother-backend/zgq-ai-code-mother-0.0.1-SNAPSHOT.jar`；
+- 生产配置移到 `/project/zgq-ai-code-mother-backend/config/application-prod.yml`（权限 600）。
+  新 jar 不再包含密钥，后续发布**不要删除这个 config 目录**；
+- systemd 单元启用 `-Dapp.screenshot.chrome-binary=/usr/bin/google-chrome-stable`
+  和 `-Dapp.screenshot.mode=cli`；
+- 服务器新增 2GB `/swapfile` 并写入 `/etc/fstab`。2GB 内存的机器上无头 Chrome 需要额外
+  内存，删除 swap 可能导致截图被 OOM 终止；
+- 旧 jar 备份保留为 `zgq-ai-code-mother-0.0.1-SNAPSHOT.jar.bak.*`，确认稳定后可清理；
+- 线上验证：`/api/health/version` 返回新构建时间，`/api/app/chat/gen/status` 返回 40100，
+  生成中断开 SSE 后 `resume` 能回放并完成，重新部署应用后封面已回填 COS。
+
