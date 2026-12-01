@@ -174,13 +174,10 @@ public class WorkflowServiceImpl implements WorkflowService {
         try {
             emitSafely(sink, WorkflowEvent.start(initialContext.getWorkflowId(),
                     "开始执行 AI 网站生成工作流"));
+            // 浏览器关闭/返回上一页只会取消 SSE 观看者，不能中断工作流本身：
+            // 继续执行剩余节点并落盘代码、同步预览，用户重新进入后可看到最终结果。
             for (NodeOutput<MessagesState<String>> output
                     : codeGenWorkflow.compiledGraph().stream(WorkflowState.initialInput(initialContext))) {
-                if (sink.isCancelled()) {
-                    log.info("工作流 SSE 已取消，停止推送后续节点，workflowId={}",
-                            initialContext.getWorkflowId());
-                    break;
-                }
                 if (output.isSTART() || output.isEND()) {
                     continue;
                 }
@@ -194,10 +191,6 @@ public class WorkflowServiceImpl implements WorkflowService {
                 emitSafely(sink, WorkflowEvent.nodeCompleted(
                         current.getWorkflowId(), output.node(), nodeName, currentStep,
                         nodeMessage(output.node(), current), current.elapsedMillis()));
-            }
-            if (sink.isCancelled()) {
-                latest.finish();
-                return;
             }
             latest.finish();
             syncAppCodeGenType(app, latest);

@@ -7,6 +7,9 @@ Wants=network-online.target
 Type=simple
 User=root
 WorkingDirectory=/project/zgq-ai-code-mother-backend
+# Vue 工程构建依赖 npm/node；systemd 默认 PATH 不一定包含 /usr/local/bin。
+Environment="PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+Environment="HOME=/root"
 # Chrome 路径同时供 Mermaid 和封面截图使用。
 # 使用 cli 模式直接执行 chrome --headless --screenshot，跳过 Selenium Manager；
 # 服务器没有 ChromeDriver 时 Selenium 会尝试联网下载驱动并长时间阻塞，cli 模式避免该问题。

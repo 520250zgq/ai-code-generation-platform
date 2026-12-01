@@ -197,7 +197,63 @@ AI 返回的 JSON 代码不完整或格式错误（可能达到输出长度上�
 如果之后仍偶发截断，优先检查提示词预算是否被改大、模型是否被换成了输出上限更小的版本；
 不要只靠调大 `max-tokens`，部分模型服务端会强制限制在 8K。
 
-## 六、SSE / 断线续传的线上检查
+## 六、Vue 工程构建与生成生命周期（2026-12-01 补充）
+
+### 6.1 Vue 模式必须有 Node/npm
+
+Vue 模式生成完成后会执行 `npm install` + `npm run build`。服务器只有 JRE 不够；
+本次线上最初就是 `npm: No such file or directory`，导致代码生成成功但预览构建失败。
+
+服务器安装 Node 20 并加入 systemd PATH：
+
+```bash
+cd /tmp
+curl -fL -o node-v20.19.5-linux-x64.tar.xz \
+  https://nodejs.org/dist/v20.19.5/node-v20.19.5-linux-x64.tar.xz
+mkdir -p /usr/local/node
+tar -xJf node-v20.19.5-linux-x64.tar.xz -C /usr/local/node --strip-components=1
+ln -sf /usr/local/node/bin/node /usr/local/bin/node
+ln -sf /usr/local/node/bin/npm /usr/local/bin/npm
+ln -sf /usr/local/node/bin/npx /usr/local/bin/npx
+node -v && npm -v
+```
+
+systemd 单元必须显式提供 PATH 和 HOME，否则 Java `ProcessBuilder` 找不到 npm：
+
+```ini
+Environment="PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+Environment="HOME=/root"
+```
+
+修改单元后执行 `systemctl daemon-reload && systemctl restart zgq-ai-code-mother`。
+Vue 构建日志出现 `npm install` 成功、`npm run build` 成功、`Vue 工程构建完成，预览已就绪`
+才算真正成功。
+
+### 6.2 页面进入/退出不得停止生成
+
+前端只在用户点击“停止”按钮时调用 `/api/app/chat/gen/stop`。**不允许在登录用户变化、
+页面加载、路由切换、`onBeforeUnmount` 中自动停止生成**：这些动作只取消当前 SSE 观看者，
+服务端后台任务继续执行，用户重新进入后通过 `resume` 接管。
+
+Vue 模式之前出现“进入 app 页面就被打断”，线上访问日志能看到 stop 请求；已移除该自动停止路径。
+现在 HTML、多文件、Vue 三种模式统一遵循：**只有显式停止才停止**。
+
+### 6.3 HTML / 多文件模式也要有 AI 流式说明
+
+HTML 和多文件模式是 JSON 输出，之前 `description` 在 `htmlCode` 之后，流式期间界面只能看到
+代码块（或只有心跳），看起来不像 Vue 模式的 AI 思考过程。
+
+提示词已要求 **`description` 必须是第一个字段**：模型开始输出后，前端先展示“生成说明”，
+随后继续流式展示代码块。这样三种模式都能看到 AI 的输出过程；生成期间仍有每 3 秒一次的
+`progress` 心跳和“已用时 N 秒”。
+
+### 6.4 工作流不能被 SSE 断开打断
+
+`WorkflowServiceImpl` 之前在每个节点前检查 `sink.isCancelled()`，浏览器断开就 `break`，
+导致工作流只执行一半。现在 SSE 只是事件观看者：断开后工作流继续执行剩余节点、落盘代码并
+更新预览状态，只是不再推送事件。
+
+## 七、SSE / 断线续传的线上检查
 
 新 jar 生效后：
 
@@ -228,7 +284,7 @@ location ^~ /api {
 后端已经返回 `X-Accel-Buffering: no` 和 `Cache-Control: no-cache, no-transform`，
 但代理层显式 `proxy_buffering off` 更稳妥。
 
-## 七、发布后验收清单
+## 八、发布后验收清单
 
 1. `systemctl is-active zgq-ai-code-mother` = active；
 2. `ss -lntp | grep 8123` 的 PID = `systemctl show -p MainPID --value`；
@@ -239,22 +295,26 @@ location ^~ /api {
 7. 生成中返回上一页再进入，仍在生成则自动接管；停止后可以立即重新生成；
 8. 部署一个应用，确认 `/dist/<deployKey>/` 可访问且封面回填成功。
 
-## 八、本次线上已执行的变更（2026-12-01）
+## 九、本次线上已执行的变更（2026-12-01）
 
-- 新 jar（构建时间 `2026-12-01T08:35:52Z`，不含 `application-prod.yml`）安装到
+- 新 jar（构建时间 `2026-12-01T09:18:51Z`，不含 `application-prod.yml`）安装到
   `/project/zgq-ai-code-mother-backend/zgq-ai-code-mother-0.0.1-SNAPSHOT.jar`；
 - 生产配置移到 `/project/zgq-ai-code-mother-backend/config/application-prod.yml`（权限 600）。
   新 jar 不再包含密钥，后续发布**不要删除这个 config 目录**；
   其中 `chat-model/streaming-chat-model/reasoning-streaming-chat-model.timeout` 已设为 `10m`；
 - systemd 单元启用 `-Dapp.screenshot.chrome-binary=/usr/bin/google-chrome-stable`
-  和 `-Dapp.screenshot.mode=cli`；
+  和 `-Dapp.screenshot.mode=cli`，并显式设置 PATH/HOME；
+- 服务器安装 Node.js 20.19.5 到 `/usr/local/node`，链接到 `/usr/local/bin/{node,npm,npx}`；
+  Vue 项目 `npm install` 约 52 秒、`npm run build` 成功，预览状态 READY；
 - 服务器新增 2GB `/swapfile` 并写入 `/etc/fstab`。2GB 内存的机器上无头 Chrome 需要额外
   内存，删除 swap 可能导致截图被 OOM 终止；
-- 前端已更新为包含宽松解析的构建（`assets/index-83lQEcWl.js`）；
-- 提示词资源已打补丁到运行中的 jar（2026-12-01 16:44）：增加输出预算、收紧 JSON 转义要求；
-- `CodeJsonParser` / `generatedResponse.ts` 已加入宽松 JSON 恢复，但仍拒绝缺少 `</html>` 的截断页面；
+- 前端已更新为 `assets/index-D7XIXBCJ.js`：移除登录用户变化时的自动停止，只有显式点击
+  “停止”才会调用 stop；同时保留宽松 JSON 解析；
+- HTML/多文件提示词要求 `description` 第一个输出，流式期间先展示 AI 说明再展示代码；
+- `CodeJsonParser` / `generatedResponse.ts` 宽松 JSON 恢复，仍拒绝缺少 `</html>` 的截断页面；
+- `WorkflowServiceImpl` 在 SSE 取消后继续执行剩余节点，不再中途 break；
 - 旧 jar 备份保留为 `zgq-ai-code-mother-0.0.1-SNAPSHOT.jar.bak.*`，确认稳定后可清理；
-- 线上验证：`/api/health/version` 返回新构建时间，`/api/app/chat/gen/status` 返回 40100，
-  生成中断开 SSE 后 `resume` 能回放并完成，首次输入提示词能在约 60 秒内完整生成并回填代码，
-  部署应用后封面已回填 COS。
+- 线上验证：HTML/多文件首次输入提示词先出现“生成说明”再流式出代码并完成；Vue 模式离开
+  页面再进入后任务保持 RUNNING 并被 resume 接管，npm 构建成功；工作流在 5 秒断开 SSE 后
+  仍继续完成代码生成与预览更新。
 

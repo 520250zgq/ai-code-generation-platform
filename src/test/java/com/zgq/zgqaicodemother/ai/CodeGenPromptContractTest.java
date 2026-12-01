@@ -28,6 +28,8 @@ class CodeGenPromptContractTest {
         assertTrue(prompt.contains("完整的 HTML 文件"), "修改时必须重新输出完整 HTML");
         assertTrue(prompt.contains("最多输出 1 个 JSON 对象"), "必须限制 JSON 对象数量，避免解析错误");
         assertTrue(prompt.contains("所有双引号必须转义"), "必须要求转义 HTML 中的双引号");
+        assertTrue(prompt.contains("description 必须作为第一个字段输出"),
+                "必须先输出 description，让 HTML 模式在生成代码期间也有可见的 AI 说明");
     }
 
     @Test
@@ -39,6 +41,8 @@ class CodeGenPromptContractTest {
         assertTrue(prompt.contains("完整的 index.html、style.css、script.js"), "修改时必须输出三个完整文件");
         assertTrue(prompt.contains("每种语言最多 1 个 JSON 字段"), "必须限制同类字段数量，避免解析错误");
         assertTrue(prompt.contains("所有双引号必须转义"), "必须要求转义代码中的双引号");
+        assertTrue(prompt.contains("description 必须作为第一个字段输出"),
+                "必须先输出 description，让多文件模式在生成代码期间也有可见的 AI 说明");
     }
 
     @Test

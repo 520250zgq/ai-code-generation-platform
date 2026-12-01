@@ -1288,12 +1288,8 @@ async function copyDeploymentUrl() {
 }
 
 watch(() => route.params.id, loadApp, { immediate: true })
-watch(
-  () => loginUserStore.loginUser.id,
-  () => {
-    if (generating.value && !isOwner.value) stopGeneration()
-  },
-)
+// 不监听登录用户变化去自动停止生成：页面刷新、重新登录或账号信息短暂为空都不应该
+// 中断服务端仍在运行的任务。停止只能由用户显式点击“停止”按钮触发。
 
 onBeforeUnmount(() => {
   ++pageVersion

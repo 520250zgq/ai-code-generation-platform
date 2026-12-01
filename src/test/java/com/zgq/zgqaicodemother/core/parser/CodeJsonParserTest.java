@@ -30,6 +30,16 @@ class CodeJsonParserTest {
     }
 
     @Test
+    void parsesDescriptionFirstJsonForStreamingUi() {
+        String json = "{\"description\":\"先生成说明\",\"htmlCode\":\"<html><body>ok</body></html>\"}";
+
+        HtmlCodeResult result = CodeJsonParser.parse(json, HtmlCodeResult.class, "htmlCode、description");
+
+        assertEquals("先生成说明", result.getDescription());
+        assertEquals("<html><body>ok</body></html>", result.getHtmlCode());
+    }
+
+    @Test
     void recoversHtmlWithUnescapedInnerQuotes() {
         String json = "{\"htmlCode\":\"" + COMPLETE_HTML + "\",\"description\":\"包含 class=\\\"hero\\\" 的页面\"}";
 

@@ -150,6 +150,19 @@ test('handles a partial property before the next file begins', () => {
   assertSafeHtml(html)
 })
 
+test('shows the AI description while htmlCode is still streaming', () => {
+  const raw = '{"description":"正在生成星空页面","htmlCode":"<!DOCTYPE html><html>'
+  assert.deepEqual(parseGeneratedResponse(raw), {
+    description: '正在生成星空页面',
+    htmlCode: '<!DOCTYPE html><html>',
+  })
+  const html = renderGeneratedResponse(raw)
+  assert.match(html, /正在生成星空页面/)
+  assert.match(html, /index\.html/)
+  assert.match(html, /language-html/)
+  assertSafeHtml(html)
+})
+
 test('recovers unescaped HTML quotes and trailing Markdown separators', () => {
   const htmlCode = '<!DOCTYPE html><html><body class="hero">你好</body></html>'
   const raw = `{"htmlCode":"${htmlCode}","description":"页面说明"}\n---\n`
