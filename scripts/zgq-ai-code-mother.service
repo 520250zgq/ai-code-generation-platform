@@ -7,9 +7,10 @@ Wants=network-online.target
 Type=simple
 User=root
 WorkingDirectory=/project/zgq-ai-code-mother-backend
-# Chrome 路径同时供 Mermaid 和封面截图使用；Selenium 驱动不可用时截图代码会回退到
-# `chrome --headless --screenshot`，因此服务器只需要安装 Chrome，不需要额外下载 ChromeDriver。
-ExecStart=/root/.sdkman/candidates/java/current/bin/java -Xms256m -Xmx640m -XX:MaxMetaspaceSize=192m -XX:+ExitOnOutOfMemoryError -Dfile.encoding=UTF-8 -Dapp.screenshot.chrome-binary=/usr/bin/google-chrome-stable -jar /project/zgq-ai-code-mother-backend/zgq-ai-code-mother-0.0.1-SNAPSHOT.jar --spring.profiles.active=prod
+# Chrome 路径同时供 Mermaid 和封面截图使用。
+# 使用 cli 模式直接执行 chrome --headless --screenshot，跳过 Selenium Manager；
+# 服务器没有 ChromeDriver 时 Selenium 会尝试联网下载驱动并长时间阻塞，cli 模式避免该问题。
+ExecStart=/root/.sdkman/candidates/java/current/bin/java -Xms256m -Xmx640m -XX:MaxMetaspaceSize=192m -XX:+ExitOnOutOfMemoryError -Dfile.encoding=UTF-8 -Dapp.screenshot.chrome-binary=/usr/bin/google-chrome-stable -Dapp.screenshot.mode=cli -jar /project/zgq-ai-code-mother-backend/zgq-ai-code-mother-0.0.1-SNAPSHOT.jar --spring.profiles.active=prod
 Restart=always
 RestartSec=5
 SuccessExitStatus=143

@@ -42,11 +42,31 @@ curl -s http://127.0.0.1:8123/api/health/screenshot
 #  "chromeBinary":"/usr/bin/google-chrome-stable","error":"..."}}
 ```
 
-生产 systemd 单元建议显式指定 Chrome 路径：
+生产 systemd 单元建议显式指定 Chrome 路径和 CLI 模式：
 
 ```text
 -Dapp.screenshot.chrome-binary=/usr/bin/google-chrome-stable
+-Dapp.screenshot.mode=cli
 ```
+
+`app.screenshot.mode=cli` 会跳过 Selenium Manager。服务器没有 ChromeDriver 时，Selenium
+可能尝试联网下载驱动并长时间阻塞；CLI 模式只依赖已安装的 Chrome，启动更快、行为更确定。
+
+### 公网 HTTP 部署地址与 Chrome HTTPS-First
+
+Chrome 158 默认开启 HTTPS-First：对公网 `http://` 地址会先尝试 HTTPS。部署服务器没有
+HTTPS 时，Chrome 返回 `net::ERR_BLOCKED_BY_CLIENT`，**进程退出码仍是 0，但不会写截图文件**，
+表现为“部署成功、封面一直为空”。
+
+CLI 截图对 HTTP 目标会自动追加：
+
+```text
+--unsafely-treat-insecure-origin-as-secure=http://<部署域名或IP>
+--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable
+```
+
+这两个参数只作用于本次无头截图进程。生产环境更推荐给部署域名配置 HTTPS；继续使用 HTTP 时
+不要去掉它们，否则封面截图会再次失败。
 
 如果确实需要 Selenium，也可以提前安装 ChromeDriver 并通过 JVM 参数指定：
 

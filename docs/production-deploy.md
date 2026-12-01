@@ -119,6 +119,21 @@ Selenium 驱动可用 → Selenium 截图
 Selenium 驱动不可用 → chrome --headless=new --no-sandbox --screenshot=... URL
 ```
 
+生产服务器没有 ChromeDriver 时，Selenium Manager 可能联网下载驱动并长时间阻塞，因此
+systemd 单元直接配置了：
+
+```text
+-Dapp.screenshot.chrome-binary=/usr/bin/google-chrome-stable
+-Dapp.screenshot.mode=cli
+```
+
+`mode=cli` 只依赖已安装的 Chrome，跳过 Selenium 初始化。
+
+另外，Chrome 158 默认会把公网 `http://` 地址升级到 HTTPS；服务器没有 HTTPS 时会出现
+`net::ERR_BLOCKED_BY_CLIENT`，进程退出码为 0 但不写截图文件。CLI 模式会为 HTTP 目标自动追加
+`--unsafely-treat-insecure-origin-as-secure` 和 `--disable-features=HttpsUpgrades,...`。
+如果以后改用 `mode=auto`，不要删除这两个参数；更推荐给部署域名配置 HTTPS。
+
 因此生产服务器只需要安装 Chrome，不再强制要求 ChromeDriver。发布后检查：
 
 ```bash

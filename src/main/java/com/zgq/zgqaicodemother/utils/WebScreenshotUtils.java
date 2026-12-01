@@ -245,26 +245,7 @@ public final class WebScreenshotUtils {
                 "chrome-profile-" + IdUtil.fastSimpleUUID());
         File logFile = new File(pngFile.getAbsolutePath() + ".log");
         try {
-            List<String> command = new ArrayList<>();
-            command.add(chromeBinary);
-            command.add("--headless=new");
-            command.add("--disable-gpu");
-            command.add("--hide-scrollbars");
-            command.add("--mute-audio");
-            command.add("--no-first-run");
-            command.add("--disable-extensions");
-            command.add("--disable-background-networking");
-            command.add("--force-device-scale-factor=1");
-            command.add("--lang=zh-CN");
-            command.add("--window-size=" + VIEWPORT_WIDTH + "," + VIEWPORT_HEIGHT);
-            command.add("--virtual-time-budget=" + CLI_VIRTUAL_TIME_BUDGET_MILLIS);
-            command.add("--user-data-dir=" + profileDir.toAbsolutePath());
-            if (isLinux()) {
-                command.add("--no-sandbox");
-                command.add("--disable-dev-shm-usage");
-            }
-            command.add("--screenshot=" + pngFile.getAbsolutePath());
-            command.add(webUrl);
+            List<String> command = buildChromeCliCommand(chromeBinary, webUrl, pngFile, profileDir);
             log.info("开始使用 Chrome 命令行生成网页截图：{}", webUrl);
             Process process = new ProcessBuilder(command)
                     .redirectErrorStream(true)
@@ -307,6 +288,59 @@ public final class WebScreenshotUtils {
         } finally {
             FileUtil.del(logFile);
             FileUtil.del(profileDir.toFile());
+        }
+    }
+
+    /**
+     * 构造 Chrome 命令行截图参数。
+     *
+     * <p>Chrome 158 默认开启 HTTPS-First：对公网 HTTP 地址会先尝试 HTTPS，握手失败后直接报
+     * {@code net::ERR_BLOCKED_BY_CLIENT}，既不加载页面也不写截图文件（进程退出码仍然是 0）。
+     * 生产部署地址通常是 {@code http://服务器IP/dist/...}，因此必须把目标 HTTP origin 标记为
+     * 安全来源并关闭自动升级；HTTPS 地址不需要该参数。</p>
+     */
+    static List<String> buildChromeCliCommand(String chromeBinary, String webUrl,
+                                              File pngFile, Path profileDir) {
+        List<String> command = new ArrayList<>();
+        command.add(chromeBinary);
+        command.add("--headless=new");
+        command.add("--disable-gpu");
+        command.add("--hide-scrollbars");
+        command.add("--mute-audio");
+        command.add("--no-first-run");
+        command.add("--disable-extensions");
+        command.add("--disable-background-networking");
+        command.add("--force-device-scale-factor=1");
+        command.add("--lang=zh-CN");
+        command.add("--window-size=" + VIEWPORT_WIDTH + "," + VIEWPORT_HEIGHT);
+        command.add("--virtual-time-budget=" + CLI_VIRTUAL_TIME_BUDGET_MILLIS);
+        command.add("--user-data-dir=" + profileDir.toAbsolutePath());
+        String httpOrigin = httpOrigin(webUrl);
+        if (httpOrigin != null) {
+            command.add("--unsafely-treat-insecure-origin-as-secure=" + httpOrigin);
+            command.add("--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable");
+        }
+        if (isLinux()) {
+            command.add("--no-sandbox");
+            command.add("--disable-dev-shm-usage");
+        }
+        command.add("--screenshot=" + pngFile.getAbsolutePath());
+        command.add(webUrl);
+        return command;
+    }
+
+    /**
+     * 提取 HTTP 地址的 origin；HTTPS 或非法地址返回 null。
+     */
+    private static String httpOrigin(String webUrl) {
+        try {
+            URI uri = URI.create(webUrl);
+            if (!"http".equalsIgnoreCase(uri.getScheme()) || StrUtil.isBlank(uri.getRawAuthority())) {
+                return null;
+            }
+            return uri.getScheme() + "://" + uri.getRawAuthority();
+        } catch (IllegalArgumentException e) {
+            return null;
         }
     }
 

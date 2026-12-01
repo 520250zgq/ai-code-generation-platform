@@ -18,9 +18,11 @@ import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
@@ -137,6 +139,31 @@ class WebScreenshotUtilsTest {
     @Test
     void screenshotRejectsBlankUrl() {
         assertThrows(BusinessException.class, () -> WebScreenshotUtils.screenshot("  "));
+    }
+
+    /**
+     * 生产部署地址是公网 HTTP 时，Chrome 158 会尝试升级 HTTPS 并返回 ERR_BLOCKED_BY_CLIENT，
+     * 必须把目标 origin 标记为安全来源并关闭升级，否则截图文件不会生成。
+     */
+    @Test
+    void chromeCliCommandDisablesHttpsUpgradeForHttpDeployUrl() {
+        List<String> command = WebScreenshotUtils.buildChromeCliCommand(
+                "/usr/bin/google-chrome", "http://1.2.3.4/dist/abc/",
+                new File("shot.png"), Path.of("profile"));
+
+        assertTrue(command.contains("--unsafely-treat-insecure-origin-as-secure=http://1.2.3.4"));
+        assertTrue(command.contains("--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable"));
+        assertEquals("http://1.2.3.4/dist/abc/", command.get(command.size() - 1));
+    }
+
+    @Test
+    void chromeCliCommandLeavesHttpsOriginAlone() {
+        List<String> command = WebScreenshotUtils.buildChromeCliCommand(
+                "/usr/bin/google-chrome", "https://example.com/app/",
+                new File("shot.png"), Path.of("profile"));
+
+        assertFalse(command.stream().anyMatch(arg -> arg.startsWith("--unsafely-treat-insecure-origin")));
+        assertEquals("https://example.com/app/", command.get(command.size() - 1));
     }
 
     @Test
