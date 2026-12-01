@@ -653,6 +653,45 @@ class AppServiceImplTest {
     }
 
     @Test
+    void deployAppUsesConfiguredRootDir() throws IOException {
+        long appId = 930_000L + Math.floorMod(System.nanoTime(), 10_000L);
+        String deployKey = "cfg" + RandomUtil.randomString(6);
+        App app = App.builder()
+                .id(appId)
+                .userId(7L)
+                .codeGenType(CodeGenTypeEnum.HTML.getValue())
+                .deployKey(deployKey)
+                .build();
+        User loginUser = new User();
+        loginUser.setId(7L);
+        doReturn(app).when(appService).getById(appId);
+        doReturn(true).when(appService).updateById(any(App.class));
+        ReflectionTestUtils.setField(appService, "deployHost", "http://localhost:8123");
+
+        File sourceDir = new File(AppConstant.CODE_OUTPUT_ROOT_DIR, "html_" + appId);
+        // 使用独立的部署根目录，验证实际写入路径来自 app.deploy.root-dir 而不是常量。
+        File configuredRoot = FileUtil.mkdir(new File(AppConstant.CODE_OUTPUT_ROOT_DIR,
+                "deploy_root_" + appId));
+        File deployDir = new File(configuredRoot, deployKey);
+        try {
+            FileUtil.mkdir(sourceDir);
+            FileUtil.writeUtf8String("<html><body>configured root</body></html>",
+                    new File(sourceDir, "index.html"));
+            ReflectionTestUtils.setField(appService, "deployRootDir", configuredRoot.getAbsolutePath());
+
+            appService.deployApp(appId, loginUser);
+
+            assertTrue(FileUtil.exist(new File(deployDir, "index.html")),
+                    "部署文件应写入 app.deploy.root-dir 指定的目录");
+            assertEquals("<html><body>configured root</body></html>",
+                    FileUtil.readUtf8String(new File(deployDir, "index.html")));
+        } finally {
+            FileUtil.del(sourceDir);
+            FileUtil.del(configuredRoot);
+        }
+    }
+
+    @Test
     void generateAppScreenshotUpdatesCoverOnSuccess() {
         long appId = 999L;
         String coverUrl = "https://cos.example.com/screenshots/cover.jpg";

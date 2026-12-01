@@ -49,7 +49,10 @@ public interface AppConstant {
     String CODE_OUTPUT_ROOT_DIR = System.getProperty("user.dir") + "/tmp/code_output";
 
     /**
-     * 应用部署目录
+     * 应用部署目录的默认值。
+     *
+     * <p>实际部署路径由 {@code app.deploy.root-dir} 配置读取，生产环境会指向 Nginx 静态目录；
+     * 该常量仅作为本地开发和配置缺省时的兜底值。</p>
      */
     String CODE_DEPLOY_ROOT_DIR = System.getProperty("user.dir") + "/tmp/code_deploy";
 

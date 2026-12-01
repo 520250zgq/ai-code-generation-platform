@@ -61,6 +61,9 @@ server:
 app:
   deploy:
     host: ${APP_DEPLOY_HOST:http://localhost}
+    # 应用部署根目录：本地默认放在项目 tmp 目录下，生产环境由 application-prod.yml
+    # 覆盖为 Nginx 的静态站点目录（也可通过环境变量 APP_DEPLOY_ROOT_DIR 指定）。
+    root-dir: ${APP_DEPLOY_ROOT_DIR:${user.dir}/tmp/code_deploy}
   # 腾讯云 COS：截图上传后返回公共访问 URL。密钥通过环境变量或 application-local.yml 注入。
   cos:
     secret-id: ${COS_SECRET_ID:}

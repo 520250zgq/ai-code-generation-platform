@@ -34,6 +34,8 @@ build/
 
 ### CUSTOM ###
 application-local.yml
+# 生产配置包含 MySQL / Redis / COS / 大模型密钥，只保存在服务器，不提交到版本库
+application-prod.yml
 .tmp
 # 运行期生成的应用代码、部署文件和网页截图
 tmp/

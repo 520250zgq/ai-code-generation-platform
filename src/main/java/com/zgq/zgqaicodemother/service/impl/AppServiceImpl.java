@@ -127,6 +127,20 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
     private String deployHost;
 
     /**
+     * 应用部署根目录，由 {@code app.deploy.root-dir} 配置。
+     *
+     * <p>本地开发默认使用项目目录下的 tmp/code_deploy；生产环境（application-prod.yml）
+     * 指向 Nginx 的静态站点目录，例如 1Panel 的
+     * {@code /opt/1panel/www/sites/zgq-ai-code-mother/tmp/code_deploy}。这样 jar 包放在
+     * 任意目录启动，生成的应用都能被 Nginx 直接访问。</p>
+     *
+     * <p>字段先赋默认值，保证不经 Spring 注入的单元测试仍使用 {@link AppConstant#CODE_DEPLOY_ROOT_DIR}；
+     * 应用启动后由配置覆盖。</p>
+     */
+    @Value("${app.deploy.root-dir:${user.dir}/tmp/code_deploy}")
+    private String deployRootDir = AppConstant.CODE_DEPLOY_ROOT_DIR;
+
+    /**
      * 根据提示词创建应用。生成类型由 AI 智能路由选择；模型不可用时回退到 HTML 模式，
      * 并返回保存后回填的应用 id。
      */
@@ -527,10 +541,10 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
                         "Vue 工程尚未构建完成，请等待预览可访问后再部署");
             }
         }
-        // 8. 复制文件到部署目录
-        String deployDirPath = AppConstant.CODE_DEPLOY_ROOT_DIR + File.separator + deployKey;
+        // 8. 复制文件到部署目录：根目录由 app.deploy.root-dir 配置，生产环境指向 Nginx 静态目录
+        File deployDir = new File(resolveDeployRootDir(), deployKey);
         try {
-            FileUtil.copyContent(sourceDir, new File(deployDirPath), true);
+            FileUtil.copyContent(sourceDir, deployDir, true);
         } catch (Exception e) {
             throw new BusinessException(ErrorCode.SYSTEM_ERROR, "部署失败：" + e.getMessage());
         }
@@ -548,6 +562,15 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
         // 11. 部署成功后异步生成截图并更新封面，截图失败不影响部署结果
         generateAppScreenshotAsync(appId, deployUrl);
         return deployUrl;
+    }
+
+    /**
+     * 解析部署根目录：配置为空时回退到常量默认值，避免配置缺省导致部署失败。
+     *
+     * @return 非空的部署根目录
+     */
+    private String resolveDeployRootDir() {
+        return StrUtil.isBlank(deployRootDir) ? AppConstant.CODE_DEPLOY_ROOT_DIR : deployRootDir.trim();
     }
 
     /**
